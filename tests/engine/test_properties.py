@@ -7,7 +7,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 
 import pytest
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from tests.support import corpus
@@ -78,17 +78,21 @@ fuzz_settings = settings(
 
 
 def crashed(result: ValidationResult) -> list[Violation]:
-    """``check_failed`` other than "too large to verify" (headers may claim any size)."""
+    """``check_failed`` other than the two verdicts any input may get: "too large to verify"
+    (headers may claim any size) and an image format Pillow has no decoder for (HEIC)."""
     return [
         v
         for v in result.violations
-        if v.code == "check_failed" and v.message != "The file is too large to be verified."
+        if v.code == "check_failed"
+        and v.message != "The file is too large to be verified."
+        and v.details.get("reason") != "missing_decoder"
     ]
 
 
 @pytest.mark.owasp("threat.parser-exploit")
 @fuzz_settings
 @given(prefix=st.sampled_from(SIGNATURES), tail=st.binary(max_size=2048), name=st.text(max_size=80))
+@example(prefix=b"\x00\x00\x00\x18ftyp", tail=b"heic", name="a.heic")
 def test_engine_never_raises_on_hostile_input(prefix: bytes, tail: bytes, name: str) -> None:
     for policy in (presets.DEFAULT, ALL_TYPES_POLICY, presets.SANITIZED_IMAGES):
         with no_errors_logged():

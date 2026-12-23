@@ -107,7 +107,7 @@ class ImageIntegrity(Check):
             return
         mime = file.file_type.mime if file.file_type is not None else ""
         if not pillow_supports(mime):
-            logger.error(
+            logger.warning(  # not an error: any visitor can send one
                 "%s images cannot be verified and are refused: the installed Pillow has no "
                 "decoder for them",
                 mime,
