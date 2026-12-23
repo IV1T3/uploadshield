@@ -9,11 +9,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from uploadshield.core.check import Check
+from uploadshield.core.containers import zip_entries, zip_head
 from uploadshield.core.types import GiB, MiB
 from uploadshield.core.upload import ContentTooLargeError
 from uploadshield.core.violations import Code, Violation
 
-from ._xmltext import checkable_encoding
+from ._xmltext import checkable_encoding, decode_head, starts_as_xml
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -37,7 +38,11 @@ _PREFIX = r"(?:[^\s<>/=\"':]+:)*"
 # are a second opinion only: _active_tags() reads the names from the markup as written.
 _SVG_RULES: dict[str, re.Pattern[str]] = {
     "script element": re.compile(rf"<\s*{_PREFIX}script\b"),
-    "script URI": re.compile(r"(?:java|vb)script:|data:text/html"),
+    "script URI": re.compile(
+        # Documents in data: URIs: they would run or load what this check looks for.
+        r"(?:java|vb)script:"
+        r"|data:\s*(?:text/(?:html|xml)|image/svg|application/(?:xml|xhtml))"
+    ),
     "foreignObject": re.compile(rf"<\s*{_PREFIX}foreignobject\b"),
     "embedded document": re.compile(rf"<\s*{_PREFIX}(?:iframe|embed|object|frame)\b"),
     "entity declaration": re.compile(r"<!entity|<!doctype[^<]*\["),
@@ -47,7 +52,8 @@ _SVG_RULES: dict[str, re.Pattern[str]] = {
     # inert ones (data:, a #fragment, a relative path).  Backslashes are normalised to
     # "/" first, so "url(http:\\e)" reads like "url(http://e)".
     "external resource": re.compile(
-        r"@import(?:\b|url\()"
+        # image-set() and src() take the URL as a plain string, without url().
+        r"@import(?:\b|url\()|image-set\s*\(|(?<![\w-])src\s*\("
         r"|(?:href\s*=|url\()\s*[\"']?\s*(?!data:)(?:[a-z][a-z0-9+.-]*:|[/\\]{2})"
     ),
     "handler element": re.compile(rf"<\s*{_PREFIX}handler\b"),
@@ -314,6 +320,15 @@ _INCLUDABLE_CODE = re.compile(_PHP_TEXT, re.IGNORECASE)
 # "require_once": 215 bytes), so a marker split across a streamed chunk boundary is
 # still wholly present in the carried overlap.
 _OVERLAP = 256
+#: What a PHP ``include`` or ``phar://`` would run from a PDF.  Not the short tags, whose
+#: bytes occur by chance, nor ``<script>``, which a PDF may show as text.
+_PDF_CODE = re.compile(_PHP_MEDIA + rb"|__halt_compiler\s*\(\s*\)", re.IGNORECASE)
+_PDF = "application/pdf"
+_EPUB = "application/epub+zip"
+#: The pages of an e-book, by name; members that start as markup are read as well.
+_PAGES = (".xhtml", ".html", ".htm", ".svg", ".xml")
+#: What makes a page run script (it may embed objects, which readers show as a fallback).
+_PAGE_SCRIPTS = frozenset({"script element", "handler element", _EVENT_HANDLER})
 _EOCD = b"PK\x05\x06"
 _CENTRAL_DIRECTORY = b"PK\x01\x02"
 _EOCD_SEARCH_WINDOW = 65_557  # 22-byte record + maximum comment length
@@ -349,6 +364,9 @@ class EmbeddedContent(Check):
     tags anywhere, because PHP's ``include`` runs them from a ``.txt`` or ``.csv`` too:
     ``<?php``, the echo tag ``<?=`` when code or its closing ``?>`` follows, and the short
     tag ``<?`` when a statement follows.
+
+    A PDF is searched for PHP and for an appended ZIP archive (``scan_pdf``), and the
+    pages of an EPUB for scripts (``scan_epub``; e-book readers run them).
     Files larger than ``max_scan_bytes`` are refused rather than scanned in part.
     """
 
@@ -358,6 +376,10 @@ class EmbeddedContent(Check):
     categories: frozenset[str] = frozenset({"image", "audio", "video"})
     scan_text: bool = True
     max_scan_bytes: int = 1 * GiB
+    scan_pdf: bool = True
+    scan_epub: bool = True
+    #: The pages of an EPUB, together.
+    max_page_bytes: int = 64 * MiB
 
     def applies(self, file: InspectedFile) -> bool:
         file_type = file.file_type
@@ -365,23 +387,55 @@ class EmbeddedContent(Check):
             return False
         if file_type.is_text:
             return self.scan_text
+        if file_type.mime == _PDF:
+            return self.scan_pdf
+        if file_type.mime == _EPUB:
+            return self.scan_epub
         return file_type.category in self.categories
 
     def run(self, file: InspectedFile) -> Iterator[Violation]:
         if file.size > self.max_scan_bytes:
             raise ContentTooLargeError(f"{file.size} bytes exceeds {self.max_scan_bytes}")
+        mime = file.file_type.mime if file.file_type is not None else ""
+        if mime == _EPUB:
+            yield from self._run_epub(file)
+            return
         text = file.file_type is not None and file.file_type.is_text
-        if marker := self._find_code(file, _INCLUDABLE_CODE if text else _CODE_MARKERS):
+        markers = _INCLUDABLE_CODE if text else _PDF_CODE if mime == _PDF else _CODE_MARKERS
+        if marker := self._find_code(file, markers):
             yield self.violation(
                 Code.EMBEDDED_CODE, "The file contains embedded code.", marker=marker
             )
             return
         if text:
             return
-        if b"%PDF-" in file.head(1024):
+        if mime != _PDF and b"%PDF-" in file.head(1024):
             yield self.violation(Code.POLYGLOT, "The file also contains a PDF document.")
         elif _embedded_zip_offset(file.tail(_EOCD_SEARCH_WINDOW)) is not None:
             yield self.violation(Code.POLYGLOT, "The file also contains a ZIP archive.")
+
+    def _run_epub(self, file: InspectedFile) -> Iterator[Violation]:
+        budget = self.max_page_bytes
+        for entry in zip_entries(file) or []:
+            head = b"" if entry.is_dir() else zip_head(file, entry, 256) or b""
+            if not (starts_as_xml(head) or (head and entry.filename.lower().endswith(_PAGES))):
+                continue
+            page = zip_head(file, entry, budget + 1) or b""
+            budget -= len(page)
+            if budget < 0:
+                raise ContentTooLargeError(f"pages exceed {self.max_page_bytes} bytes")
+            raw = decode_head(page).lower()
+            found = sorted(_active_tags(raw) & _PAGE_SCRIPTS)
+            if _SVG_RULES["script URI"].search(_normalize_markup(raw)):
+                found.append("script URI")
+            if found or not checkable_encoding(page):
+                yield self.violation(
+                    Code.EMBEDDED_CODE,
+                    "The e-book contains scripts.",
+                    marker=found[0] if found else "unsupported encoding",
+                    member=entry.filename,
+                )
+                return
 
     @staticmethod
     def _find_code(file: InspectedFile, markers: re.Pattern[bytes]) -> str | None:

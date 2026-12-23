@@ -123,8 +123,31 @@ def test_inactive_checks_are_pointed_out(cli: Cli, monkeypatch: pytest.MonkeyPat
         importlib.util, "find_spec", lambda name, *a: None if name == "PIL" else real(name, *a)
     )
     run = cli("policies", "sanitized_images")
-    assert "image does nothing without uploadshield[images]" in run.out
-    assert "reencode_image does nothing without uploadshield[images]" in run.out
+    assert "image refuses the files it applies to without uploadshield[images]" in run.out
+    assert "reencode_image refuses the files it applies to without" in run.out
     data = cli("policies", "images", "--json").json()
     assert data["policies"][0]["inactive"] == ["image"]
     assert Path  # keep the import for type checkers
+
+
+def test_formats_pillow_cannot_decode_are_pointed_out(
+    cli: Cli, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from PIL import Image
+
+    Image.init()
+    monkeypatch.delitem(Image.OPEN, "HEIF", raising=False)
+    (tmp_path / "photo_policy.py").write_text(
+        "from uploadshield import Policy\nPHOTOS = Policy(allowed_types={'image/heic'})\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    photo = tmp_path / "a.heic"
+    photo.write_bytes(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic" + b"\x00" * 64)
+    message = "image/heic: the installed Pillow cannot decode them"
+    assert message in cli("policies", "photo_policy.PHOTOS").out
+    run = cli("validate", "--policy", "photo_policy.PHOTOS", str(photo))
+    assert run.status == 1
+    assert "check_failed" in run.out
+    assert message in run.err
+    # A scan applies no policy: the other checks judge the file.
+    assert cli("scan", str(photo)).status == 0

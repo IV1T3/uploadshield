@@ -69,9 +69,12 @@ judges each file by its content with a built-in **scan policy**:
   verified, never skipped;
 - nothing is sanitized.
 
-Checks whose optional dependency is missing do nothing, and the command says so on
-standard error: plain `uvx uploadshield` has no Pillow, so images are not decoded. Use
-`uvx --from "uploadshield[images]" uploadshield scan ...` for image checks.
+Checks whose optional dependency is missing are left out of a scan, and the command says
+so on standard error: plain `uvx uploadshield` has no Pillow, so images are not decoded.
+(`uploadshield validate`, which applies a policy, refuses such images, as your application would.) Use
+`uvx --from "uploadshield[images]" uploadshield scan ...` for image checks. HEIC images
+are not decoded without a Pillow plugin either: a scan judges them by its other checks,
+`validate` refuses them.
 
 Each line shows what decided the file's verdict; `--json` lists every finding. Add a
 second opinion with `--clamav ADDRESS`, `--yara RULES` (repeatable) or `--magika`.
@@ -187,7 +190,7 @@ Details: uploadshield policies <name>
 
 `uploadshield policies NAME` shows what a policy allows, its size limit, the checks
 in the order they run (with their non-default options), its sanitizers, and warns when
-a check or sanitizer does nothing because an extra is missing. With `--django`, your
+a check or sanitizer cannot work because an extra is missing. With `--django`, your
 project's policies are listed too, marked `(project)`.
 
 ```console

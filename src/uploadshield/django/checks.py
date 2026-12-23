@@ -9,7 +9,7 @@ from django.core import checks
 from django.core.exceptions import ImproperlyConfigured
 
 from uploadshield.checks import ImageIntegrity, YaraRules
-from uploadshield.checks.image import PILLOW_FORMATS
+from uploadshield.checks.image import PILLOW_FORMATS, undecodable_types
 
 from .conf import SETTING, load_config
 
@@ -78,12 +78,25 @@ def _policy_messages(policy: Policy) -> list[checks.CheckMessage]:
     if raster and uses_pillow and ImageIntegrity.missing_dependencies():
         found.append(
             checks.Warning(
-                f"Upload policy {label!r} accepts images but Pillow is not installed, so image "
-                "integrity checks are skipped.",
+                f"Upload policy {label!r} accepts images but Pillow is not installed: they "
+                "cannot be verified, so every image is refused (unless the policy uses "
+                "ImageIntegrity(allow_without_pillow=True)).",
                 hint="uv add 'uploadshield[images]'",
                 id="uploadshield.W002",
             )
         )
+    found += [
+        checks.Warning(
+            f"Upload policy {label!r} allows {', '.join(undecodable)}, but the installed "
+            "Pillow cannot decode them: they cannot be verified, so they are refused.",
+            hint="Register a Pillow plugin for them (HEIC: pillow-heif) in AppConfig.ready(), "
+            "leave them out of allowed_types, or accept them undecoded with "
+            "ImageIntegrity(allow_undecodable=True).",
+            id="uploadshield.W005",
+        )
+        for component in policy.pipeline
+        if (undecodable := undecodable_types(component, policy.types))
+    ]
     return found
 
 

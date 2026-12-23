@@ -53,6 +53,7 @@ DANGEROUS_EXTENSIONS = frozenset(
         "php6",
         "php7",
         "php8",
+        "php9",
         "phpt",
         "pht",
         "phtm",
@@ -202,24 +203,42 @@ def _is_forbidden_char(char: str) -> bool:
 def name_variants(name: str) -> list[tuple[str, str]]:
     """``(variant, how)`` pairs: the name itself and how later layers may read it.
 
+    Decoding goes on until nothing changes, in any order (a fullwidth percent sign is one
+    after normalisation), but not without end: see :func:`_decode_name`.
+
     OWASP: validate *after* decoding.  Names are percent-decoded repeatedly (double
     encoding: ``%2500`` -> ``%00`` -> NUL) and NFKC-normalised, which is what Windows'
     "best fit" conversion and many filesystems do to fullwidth forms (U+FF50 U+FF48
     U+FF50 -> ``php``, U+FF0F -> ``/``) and superscripts (``COM\u00b9`` -> ``COM1``).
     """
+    return _decode_name(name)[0]
+
+
+#: More readings than any honest name has: one that still decodes is refused.
+_MAX_VARIANTS = 16
+
+
+def _decode_name(name: str) -> tuple[list[tuple[str, str]], bool]:
+    """The variants of ``name``, and whether those are all there are."""
     variants = [(name, "raw")]
+    seen = {name}
+    # Percent-decoding first, so that a reading both ways lead to is labelled with it.
     current = name
-    for _ in range(3):
-        decoded = unquote(current)
-        if decoded == current:
-            break
+    while (decoded := unquote(current)) not in seen:
+        if len(variants) >= _MAX_VARIANTS:
+            return variants, False
+        seen.add(decoded)
         variants.append((decoded, "percent-decoded"))
         current = decoded
-    for text, _how in list(variants):
-        normalized = unicodedata.normalize("NFKC", text)
-        if all(normalized != seen for seen, _ in variants):
-            variants.append((normalized, "normalized"))
-    return variants
+    for text, _how in variants:  # grows while it is read
+        for reading in (unicodedata.normalize("NFKC", text), unquote(text)):
+            if reading in seen:
+                continue
+            if len(variants) >= _MAX_VARIANTS:
+                return variants, False
+            seen.add(reading)
+            variants.append((reading, "normalized"))
+    return variants, True
 
 
 #: Content that executes scripts in browsers; wildcards never match these.
@@ -284,7 +303,10 @@ class FilenameCheck(Check):
             yield self.violation(Code.FILENAME_INVALID, "The file has no name.")
             return
         reported: set[tuple[str, str]] = set()
-        for variant, how in name_variants(name):
+        variants, complete = _decode_name(name)
+        if not complete:
+            yield self.violation(Code.FILENAME_INVALID, "The file name is encoded too many times.")
+        for variant, how in variants:
             for found in self._name_rules(variant, how):
                 key = (str(found.code), found.message)
                 if key in reported:

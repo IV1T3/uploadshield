@@ -333,6 +333,11 @@ class UploadShield:
     def init_app(self, app: Flask) -> None:
         state = _load_state(app.config.get("UPLOADSHIELD", {}))
         app.extensions[EXTENSION] = state
+        configured = [state.default_policy, *(policy for _, policy in state.endpoint_policies)]
+        configured += [
+            state.policies[name] for name in app.config.get("UPLOADSHIELD", {}).get("POLICIES", {})
+        ]
+        web.warn_about_missing_dependencies(p for p in configured if p is not None)
         if state.protect_all:
             app.before_request(_protect)
 

@@ -12,6 +12,7 @@ from uploadshield.checks import (
     ClamAV,
     EmbeddedContent,
     FilenameCheck,
+    ImageIntegrity,
     MagikaCheck,
     YaraRules,
 )
@@ -46,12 +47,7 @@ def scan_policy(extra_checks: tuple[Check, ...] = ()) -> Policy:
         for t in all_types()
         if not t.executable and t.mime not in ACTIVE_TYPES | UNINSPECTED_ARCHIVES
     }
-    content_checks = tuple(
-        dataclasses.replace(check, max_scan_bytes=1 << 62)
-        if isinstance(check, EmbeddedContent)
-        else check
-        for check in DEFAULT_CONTENT_CHECKS
-    )
+    content_checks = tuple(_for_scanning(check) for check in DEFAULT_CONTENT_CHECKS)
     return Policy(
         name="scan",
         allowed_types=allowed,
@@ -62,6 +58,15 @@ def scan_policy(extra_checks: tuple[Check, ...] = ()) -> Policy:
         checks=extra_checks,
         fail_fast=False,
     )
+
+
+def _for_scanning(check: Check) -> Check:
+    if isinstance(check, EmbeddedContent):
+        return dataclasses.replace(check, max_scan_bytes=1 << 62)
+    if isinstance(check, ImageIntegrity):
+        # Images that cannot be decoded are still judged by all other checks.
+        return dataclasses.replace(check, allow_without_pillow=True, allow_undecodable=True)
+    return check
 
 
 def scanner_checks(

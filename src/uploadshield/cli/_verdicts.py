@@ -278,10 +278,12 @@ CODE_INFO: dict[Code, CodeInfo] = {
     Code.CHECK_FAILED: CodeInfo(
         U,
         "check failed",
-        "A check could not finish: the file needs more memory than it may use, or the "
-        "check crashed.",
-        "A very large file - or a bug, which you are welcome to report.",
-        "raise the check's limit, e.g. PdfActiveContent(max_bytes=...)",
+        "A check could not finish: the file needs more memory than it may use, the check "
+        "needs a library or an image decoder that is not installed, or it crashed.",
+        "A very large file, an image Pillow is missing or has no decoder for (HEIC) - or a bug, "
+        "which you are welcome to report.",
+        "raise the check's limit, e.g. PdfActiveContent(max_bytes=...), or install the "
+        "missing extra, e.g. uv add 'uploadshield[images]'",
     ),
 }
 

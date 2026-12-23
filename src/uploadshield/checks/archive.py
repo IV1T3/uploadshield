@@ -13,19 +13,26 @@ import struct
 import tarfile
 import zipfile
 import zlib
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-from typing import IO, TYPE_CHECKING, NoReturn, Self, cast
+from typing import IO, TYPE_CHECKING, ClassVar, NoReturn, Self, cast
 
 from uploadshield.core.check import Check
-from uploadshield.core.containers import ZIP_ERRORS
-from uploadshield.core.types import GiB, MiB
+from uploadshield.core.containers import (
+    MAX_DIRECTORY_ENTRIES,
+    ZIP_ERRORS,
+    OversizedDirectoryError,
+    count_in,
+    open_zip,
+)
+from uploadshield.core.types import GiB, KiB, MiB
 from uploadshield.core.violations import Code, Violation
 
-from .basic import DANGEROUS_EXTENSIONS, DANGEROUS_NAMES, extension_segments
+from .basic import DANGEROUS_EXTENSIONS, DANGEROUS_NAMES, extension_segments, name_variants
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator, Iterator
     from tarfile import TarFile
 
     from uploadshield.core.types import FileType
@@ -49,6 +56,32 @@ _FORMATS = {
 }
 #: What reading a damaged tar archive or compressed stream raises.
 _STREAM_ERRORS = (*ZIP_ERRORS, tarfile.TarError, lzma.LZMAError)
+_END_RECORD = b"PK\x05\x06"
+_DESCRIPTOR = b"PK\x07\x08"
+_ZIP64_EXTRA = 0x0001
+_UNICODE_PATH_EXTRA = 0x7075
+#: What tarfile may read for one member before it returns it: its header with the
+#: extended ones in front (PAX records, GNU long names, sparse maps).  tarfile keeps all of
+#: that in memory at some twenty times its size, before a member can be counted.  The
+#: limit is the one Go's archive/tar uses.
+_MAX_HEADER_BYTES = 1 * MiB
+#: The same for a whole walk: per member it may hold, and at least this much.
+_HEADER_BYTES_PER_ENTRY = 4 * KiB
+_MIN_HEADER_BUDGET = 8 * MiB
+#: Records of global PAX headers: tarfile copies them all for every member.
+_MAX_GLOBAL_RECORDS = 1_000
+#: Files that Windows acts on when they are opened, or merely shown in a folder once
+#: extracted (a ``.library-ms`` or ``.theme`` file makes Explorer log on to a server it
+#: names).  Only a member's last extension counts: these words are ordinary elsewhere in
+#: a name ("dark.theme.css").
+_LAUNCHED_EXTENSIONS = frozenset(
+    {
+        "library-ms", "searchconnector-ms", "search-ms", "theme", "themepack",
+        "deskthemepack", "rdp", "msix", "msixbundle", "appx", "appxbundle",
+        "appinstaller", "diagcab", "msu", "xbap", "ps2", "ps2xml", "psc1", "wll",
+        "xla", "xlam",
+    }
+)  # fmt: skip
 
 
 def _dangerous_member(name: str) -> bool:
@@ -56,10 +89,20 @@ def _dangerous_member(name: str) -> bool:
 
     Judged as extractors write it: tarfile stores a *regular* member named
     ``shell.php/`` as the file ``shell.php`` (Windows also drops a trailing ``\\``).
+    Like an uploaded file's name it is also judged as later layers may decode it.
     """
+    if name.isascii() and "%" not in name:
+        return _dangerous_name(name)
+    return any(_dangerous_name(variant) for variant, _ in name_variants(name))
+
+
+def _dangerous_name(name: str) -> bool:
     basename = name.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
-    return basename in DANGEROUS_NAMES or bool(
-        set(extension_segments(basename)) & DANGEROUS_EXTENSIONS
+    segments = list(extension_segments(basename))
+    return (
+        basename in DANGEROUS_NAMES
+        or not DANGEROUS_EXTENSIONS.isdisjoint(segments)
+        or (bool(segments) and segments[-1] in _LAUNCHED_EXTENSIONS)
     )
 
 
@@ -150,18 +193,59 @@ class _Header(tarfile.TarInfo):
     The walk reads with ``ignore_zeros`` to find members hidden after an
     end-of-archive marker; tarfile would then also skip *damaged* headers without a
     word, and a lenient extractor may extract a member from one.  Those end the walk.
+
+    ``meter`` (set on a subclass made for each archive) bounds what a header makes
+    tarfile read; extended headers call this method again for the one that follows.
     """
 
     __slots__ = ()
+    meter: ClassVar[_HeaderMeter]
 
     @classmethod
     def fromtarfile(cls, tarfile: TarFile) -> Self:
         try:
-            return super().fromtarfile(tarfile)
+            with cls.meter.header():
+                return super().fromtarfile(tarfile)
         except _END_OF_HEADERS:
             raise  # a zero block, or the end of the stream
         except _HEADER_ERROR as exc:
             raise _DamagedHeader(str(exc)) from None
+
+
+class _HeaderMeter:
+    """The stream a tar archive is read from: refuses headers that ask for too much
+    *while* tarfile reads them, as it would hold all of one in memory first."""
+
+    def __init__(self, walk: _Walk, source: IO[bytes], archive: str | None) -> None:
+        self._walk = walk
+        self._source = source
+        self._archive = archive
+        self._depth = 0
+        self._read = 0
+
+    @contextmanager
+    def header(self) -> Generator[None]:
+        if self._depth == 0:
+            self._read = 0
+        self._depth += 1
+        try:
+            yield
+        finally:
+            self._depth -= 1
+
+    def read(self, size: int) -> bytes:
+        data = self._source.read(size)
+        if self._depth:
+            self._read += len(data)
+            if self._read > _MAX_HEADER_BYTES:
+                self.refuse()
+        return data
+
+    def refuse(self) -> NoReturn:
+        self._walk.stop(
+            Code.ARCHIVE_BOMB, "The archive expands to an unsafe size.",
+            archive=self._archive, reason="headers",
+        )  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,10 +266,17 @@ class ArchiveSafety(Check):
     calculation"): every member is inflated as a stream - nothing is stored - and must
     expand to exactly the size and CRC its header declares.  A header that understates
     the size is refused as soon as the extra byte appears, so lying archives cost no more
-    than they claim.  Compressed tar archives are measured as they decompress, against
-    the same budget and ratio.  Archives inside archives (``42.zip``, documents embedded
+    than they claim.  Tar headers are bounded while they are read (1 MiB for one member).
+    Compressed tar archives are measured as they decompress, against the same budget and
+    ratio.  Archives inside archives (``42.zip``, documents embedded
     in documents, ``site.zip`` inside ``backup.tar.gz``) are walked the same way up to
     ``max_depth`` levels, sharing one entry and byte budget.
+
+    A ZIP is described twice, by its central directory and by a header in front of each
+    member, and extractors that read it as a stream only see the latter.  Both must tell
+    the same story: members may not overlap, their two headers must agree, every name
+    a header offers is judged, and data that belongs to no member may not hold another
+    one (:class:`_Layout`).
 
     For ZIP, the cheap declared-size checks still run first, from the central directory
     alone: entry count, total size, compression ratio and *overlapping entries* (the
@@ -231,6 +322,7 @@ class _Walk:
     entries: int = 0
     declared: int = 0
     inflated: int = 0
+    header_bytes: int = 0
 
     def note(self, code: Code, message: str, **details: object) -> None:
         """Record a violation and keep walking (more problems may follow)."""
@@ -256,7 +348,15 @@ class _Walk:
         try:
             if kind == "zip":
                 try:
-                    zf = zipfile.ZipFile(fh)
+                    limit = max(self.check.max_entries, MAX_DIRECTORY_ENTRIES)
+                    zf = open_zip(fh, max_entries=limit)
+                except OversizedDirectoryError as exc:
+                    self.stop(
+                        Code.ARCHIVE_BOMB,
+                        "The archive expands to an unsafe size.",
+                        entries=exc.entries,
+                        **_at(member),
+                    )
                 except ZIP_ERRORS:
                     if inner:
                         return  # starts like a ZIP but is none: an ordinary member
@@ -291,9 +391,19 @@ class _Walk:
         check = self.check
         unsafe: list[str] = []
         dangerous: list[str] = []
+        meter = _HeaderMeter(self, stream, prefix.removesuffix("/") or None)
+        header = type("_MeteredHeader", (_Header,), {"__slots__": (), "meter": meter})
+        budget = max(_MIN_HEADER_BUDGET, check.max_entries * _HEADER_BYTES_PER_ENTRY)
         try:
-            with tarfile.open(fileobj=stream, mode="r|", ignore_zeros=True, tarinfo=_Header) as tf:
-                for info in tf:
+            with tarfile.open(
+                fileobj=cast("IO[bytes]", meter), mode="r|", ignore_zeros=True, tarinfo=header
+            ) as tf:
+                while (info := tf.next()) is not None:
+                    # tarfile would keep every header until the end.
+                    tf.members = []  # ty: ignore[unresolved-attribute] - not in its stub
+                    self.header_bytes += info.offset_data - info.offset
+                    if self.header_bytes > budget or len(tf.pax_headers) > _MAX_GLOBAL_RECORDS:
+                        meter.refuse()
                     if info.size < 0:  # a size that would send the reader backwards
                         raise tarfile.HeaderError("negative member size")
                     self.entries += 1
@@ -438,7 +548,17 @@ class _Walk:
                 archive=prefix or None,
             )
 
-        unsafe = [prefix + e.filename for e in entries if _unsafe_path(e.filename)]
+        layout = _Layout(zf, fh, size)
+        if layout.overlapping:
+            self.stop(
+                Code.ARCHIVE_BOMB,
+                "The archive expands to an unsafe size.",
+                entries=self.entries,
+                overlapping=True,
+                archive=prefix or None,
+            )
+        names = [(prefix + e.filename, e, layout.names(e)) for e in entries]
+        unsafe = [name for name, _, given in names if any(map(_unsafe_path, given))]
         links = [prefix + e.filename for e in entries if stat.S_ISLNK(e.external_attr >> 16)]
         if unsafe or links:
             self.note(
@@ -448,9 +568,9 @@ class _Walk:
             )
         if check.check_member_names and (
             dangerous := [
-                prefix + e.filename
-                for e in entries
-                if not e.is_dir() and _dangerous_member(e.filename)
+                name
+                for name, e, given in names
+                if any(not n.endswith("/") and _dangerous_member(n) for n in given)
             ]
         ):
             self.note(
@@ -464,13 +584,19 @@ class _Walk:
                 Code.ARCHIVE_ENCRYPTED,
                 "Encrypted archives cannot be checked and are not allowed.",
             )
-            return  # their contents cannot be measured
-        if not check.verify_sizes:
-            return
-        for info in entries:
-            if info.is_dir() or info.flag_bits & 0x1:
-                continue
-            self.member(zf, fh, info, depth=depth, prefix=prefix)
+        elif check.verify_sizes:  # the contents of encrypted members cannot be measured
+            for info in entries:
+                if not (info.is_dir() or info.flag_bits & 0x1):
+                    self.member(zf, fh, info, depth=depth, prefix=prefix)
+        # Last, as a member that lies about its size was named more precisely above.
+        if layout.problem is not None:
+            reason, culprit = layout.problem
+            self.stop(
+                Code.ARCHIVE_CORRUPT,
+                "The archive is damaged or unreadable.",
+                reason=reason,
+                **_at(prefix + culprit if culprit else prefix.removesuffix("/")),
+            )
 
     def member(
         self, zf: zipfile.ZipFile, fh: IO[bytes], info: zipfile.ZipInfo, *, depth: int, prefix: str
@@ -509,6 +635,116 @@ class _Walk:
         return self.check.max_uncompressed_bytes - self.inflated
 
 
+class _Layout:
+    """Where the members of a ZIP lie, and whether the headers in front of them say what
+    the central directory says.
+
+    ``overlapping`` is set when two members share bytes, ``problem`` when an extractor
+    that reads the file as a stream (libarchive from a pipe, Java's ``ZipInputStream``)
+    would find other members than the directory lists.
+    """
+
+    def __init__(self, zf: zipfile.ZipFile, fh: IO[bytes], size: int) -> None:
+        self._fh = fh
+        self._names: dict[int, set[str]] = {}  # by offset: a name may occur twice
+        self.overlapping = False
+        self.problem: tuple[str, str] | None = None
+        position = 0
+        for info in sorted(zf.infolist(), key=lambda e: e.header_offset):
+            if info.header_offset < position:
+                if info.header_offset < 0:
+                    self.problem = ("offset", info.filename)
+                else:
+                    self.overlapping = True
+                return
+            if self._hides_member(position, info.header_offset):
+                self.problem = ("unlisted data", "")
+                return
+            length = self._header(info)
+            if length is None:
+                self.problem = ("header mismatch", info.filename)
+                return
+            position = info.header_offset + length + info.compress_size
+        if position > zf.start_dir:
+            self.overlapping = True
+        elif self._hides_member(position, zf.start_dir) or self._trailer(zf, size):
+            self.problem = ("unlisted data", "")
+
+    def names(self, info: zipfile.ZipInfo) -> set[str]:
+        """Every name an extractor may give the member: the plain one, and the Unicode
+        path that either header may carry besides."""
+        return self._names.get(info.header_offset, set()) | {info.filename, info.orig_filename}
+
+    def _hides_member(self, start: int, end: int) -> bool:
+        return end > start and count_in(self._fh, _LOCAL_HEADER, start, end) > 0
+
+    def _trailer(self, zf: zipfile.ZipFile, size: int) -> bool:
+        """Whether what follows the directory holds a member or a second end record."""
+        end = zf.start_dir
+        for _ in zf.infolist():
+            self._fh.seek(end)
+            lengths = struct.unpack("<HHH", self._fh.read(46)[28:34])
+            end += 46 + sum(lengths)
+        return self._hides_member(end, size) or count_in(self._fh, _END_RECORD, end, size) > 1
+
+    def _header(self, info: zipfile.ZipInfo) -> int | None:
+        """The length of the member's own header; ``None`` if it contradicts ``info``."""
+        fh = self._fh
+        fh.seek(info.header_offset)
+        header = fh.read(_LOCAL_HEADER_SIZE)
+        if len(header) < _LOCAL_HEADER_SIZE or not header.startswith(_LOCAL_HEADER):
+            return None
+        flags, method = struct.unpack_from("<HH", header, 6)
+        crc, packed, unpacked, name_length, extra_length = struct.unpack_from("<IIIHH", header, 14)
+        name = fh.read(name_length)
+        extra = fh.read(extra_length)
+        if not _same_name(name, info):
+            return None
+        self._names[info.header_offset] = {
+            path
+            for source in (info.extra, extra)
+            if (path := _unicode_path(_extra_fields(source))) is not None
+        }
+        if 0xFFFFFFFF in (packed, unpacked):  # ZIP64: the sizes are in an extra field
+            sizes = _extra_fields(extra).get(_ZIP64_EXTRA, b"")
+            values = list(struct.unpack_from(f"<{len(sizes) // 8}Q", sizes))
+            unpacked = values.pop(0) if unpacked == 0xFFFFFFFF and values else unpacked
+            packed = values.pop(0) if packed == 0xFFFFFFFF and values else packed
+        stated = (crc, packed, unpacked)
+        listed = (info.CRC, info.compress_size, info.file_size)
+        length = _LOCAL_HEADER_SIZE + name_length + extra_length
+        if method != info.compress_type or (flags ^ info.flag_bits) & 0x1:
+            return None
+        if not flags & 0x8:
+            return length if stated == listed else None
+        # The sizes follow the data, in a descriptor; here they are zero (or right).
+        if any(given not in (0, known) for given, known in zip(stated, listed, strict=True)):
+            return None
+        if method == zipfile.ZIP_STORED and packed == 0 and info.compress_size:
+            # Nothing tells a stream reader where stored data ends but the descriptor's
+            # signature: data that contains one ends early, and may go on with a member.
+            start = info.header_offset + length
+            if count_in(fh, _DESCRIPTOR, start, start + info.compress_size):
+                return None
+        return length
+
+
+def _extra_fields(extra: bytes) -> dict[int, bytes]:
+    fields: dict[int, bytes] = {}
+    position = 0
+    while position + 4 <= len(extra):
+        kind, length = struct.unpack_from("<HH", extra, position)
+        fields.setdefault(kind, extra[position + 4 : position + 4 + length])
+        position += 4 + length
+    return fields
+
+
+def _unicode_path(fields: dict[int, bytes]) -> str | None:
+    """The name in a Unicode Path field (version, CRC of the plain name, UTF-8 name)."""
+    field = fields.get(_UNICODE_PATH_EXTRA, b"")
+    return field[5:].decode("utf-8", "replace") if len(field) > 5 else None
+
+
 def _starts_as_archive(zf: zipfile.ZipFile, fh: IO[bytes], info: zipfile.ZipInfo) -> bool:
     measured = _inflate(zf, fh, info, limit=_SNIFF_BYTES, keep=True)
     return measured is not None and measured[2] is not None
@@ -522,13 +758,16 @@ def _data_offset(fh: IO[bytes], info: zipfile.ZipInfo) -> int | None:
     if len(header) < _LOCAL_HEADER_SIZE or not header.startswith(_LOCAL_HEADER):
         return None
     name_length, extra_length = struct.unpack_from("<HH", header, 26)
-    # Extractors that follow the local header must see the name that was checked:
-    # a local "config.php" behind a central "config.txt" is refused like zipfile does.
-    local_name = fh.read(name_length)
-    encoding = "utf-8" if info.flag_bits & 0x800 else "cp437"
-    if local_name.decode(encoding, "replace") != info.orig_filename:
+    if not _same_name(fh.read(name_length), info):
         return None
     return info.header_offset + _LOCAL_HEADER_SIZE + name_length + extra_length
+
+
+def _same_name(local_name: bytes, info: zipfile.ZipInfo) -> bool:
+    """Extractors that follow the local header must see the name that was checked: a
+    local "config.php" behind a central "config.txt" is refused like zipfile does."""
+    encoding = "utf-8" if info.flag_bits & 0x800 else "cp437"
+    return local_name.decode(encoding, "replace") == info.orig_filename
 
 
 def _compressed(fh: IO[bytes], start: int, length: int) -> Iterator[bytes]:

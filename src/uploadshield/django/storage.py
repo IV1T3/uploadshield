@@ -23,6 +23,7 @@ policy are not checked again: the result travels with the file object.
 
 from __future__ import annotations
 
+import io
 import posixpath
 from types import MappingProxyType
 from typing import IO, TYPE_CHECKING, Any
@@ -51,6 +52,18 @@ if TYPE_CHECKING:
 __all__ = ["ValidatingStorage", "ValidatingStorageMixin"]
 
 
+def _as_bytes(content: File) -> File:
+    """``content``, or its UTF-8 bytes if it holds text (``ContentFile("...")``).
+
+    What is judged must be what is stored, so the text is encoded once, here.
+    """
+    inner = getattr(content, "file", None)
+    if not isinstance(inner, io.TextIOBase):
+        return content
+    inner.seek(0)
+    return ContentFile(inner.read().encode("utf-8"), name=content.name)
+
+
 class ValidatingStorageMixin(Storage):
     """Add upload validation to a storage class (``class S3(ValidatingStorageMixin, S3Storage)``).
 
@@ -63,7 +76,8 @@ class ValidatingStorageMixin(Storage):
     path_policies: Mapping[str, PolicyRef | None] = MappingProxyType({})
 
     def policy_for_name(self, name: str) -> Policy | None:
-        normalized = name.replace("\\", "/").lstrip("/")
+        # Compared as the backend will resolve it: "./avatars/x" is stored in "avatars/".
+        normalized = posixpath.normpath(name.replace("\\", "/")).lstrip("/")
         ref: PolicyRef | None = self.upload_policy
         best = -1
         for prefix, candidate in self.path_policies.items():
@@ -91,6 +105,7 @@ class ValidatingStorageMixin(Storage):
             return name, content
         if isinstance(content, RejectedUpload):
             self._reject(content.result, policy, enforce=True)  # placeholders hold no data
+        content = _as_bytes(content)
         # Judge the name the file is stored and served under (upload_to may rename it).
         stored_name = posixpath.basename(name.replace("\\", "/"))
         result = validate_file(content, policy, field=None, name=stored_name, stored=True)

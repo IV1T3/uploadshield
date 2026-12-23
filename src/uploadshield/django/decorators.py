@@ -11,7 +11,15 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast, overloa
 from asgiref.sync import sync_to_async
 from django.views import View
 
-from .service import SKIP, USE_DEFAULT, VIEW_ATTR, ViewSpec, rejection_response, validate_request
+from .service import (
+    SKIP,
+    USE_DEFAULT,
+    VIEW_ATTR,
+    ViewSpec,
+    parsed_by_drf,
+    rejection_response,
+    validate_request,
+)
 
 if TYPE_CHECKING:
     from django.http import HttpRequest, HttpResponse
@@ -38,31 +46,48 @@ class ViewDecorator(Protocol):
 
 
 def _check(request: HttpRequest, spec: ViewSpec) -> HttpResponse | None:
-    """Validate the request unless ``ValidatingUploadHandler`` will -> rejection or None.
+    """Validate the files that exist by now, and see to it that any parsed later are.
 
-    With the handler installed nothing needs to happen up front: it reads this view's
-    spec and validates whenever the body is parsed (by the view, a form or DRF).  A
-    multipart POST that was already parsed (before routing), or that Django will parse
-    without the handler, is validated here.  Any other body without the handler (DRF's
-    PUT/PATCH and raw file uploads, which Django never parses) gets a handler for this
-    request, so it is validated while whatever parser reads it.
+    Files that were parsed already - by Django, or by DRF because a permission or an
+    authentication class read ``request.data`` - are judged here.  Whatever reads the
+    body from now on finds a ``ValidatingUploadHandler`` that applies this view's spec.
+
+    Whether Django *has* parsed a body cannot be told from ``request._files`` alone: it
+    parses files only from a ``multipart/form-data`` POST, but sets an empty ``_files``
+    on every other request as soon as something reads ``request.POST`` (DRF's
+    ``SessionAuthentication`` does).  The body is then still unread, and DRF's parsers
+    accept it: a PUT, a raw upload, or a POST sent as ``multipart/*``.
     """
     if spec.mode == "off":
         return None
-    # DRF's Request (``@api_view``) wraps the HttpRequest; its own ``_files`` says nothing
-    # about whether Django parsed the body.
-    request = getattr(request, "_request", request)
-    parsed = hasattr(request, "_files")
+    # DRF's Request (``@api_view``, methods of an APIView) wraps the HttpRequest.
+    wrapper, request = request, getattr(request, "_request", request)
+    if wrapper is not request and (files := parsed_by_drf(wrapper)) is not None:
+        response = None
+        if files:
+            validation = validate_request(request, spec, wrapper=wrapper)
+            response = rejection_response(request, validation, spec)
+        _apply_to_later_parsing(request, spec)
+        return response
+    if request.method == "POST" and request.content_type == "multipart/form-data":
+        parsed = hasattr(request, "_files")
+        if parsed or _installed_handler(request) is None:
+            response = rejection_response(request, validate_request(request, spec), spec)
+            # DRF parses the body once more if something kept a copy (request.body).
+            _apply_to_later_parsing(request, spec)
+            return response
+    _apply_to_later_parsing(request, spec)
+    return None
+
+
+def _apply_to_later_parsing(request: HttpRequest, spec: ViewSpec) -> None:
+    """Have every file parsed from here on validated against ``spec``."""
     handler = _installed_handler(request)
-    if handler is not None and not parsed:
+    if handler is not None:
         # Routing may not see this decorator (DRF, method_decorator): tell the handler.
         handler.use_spec(spec)
-    if request.method == "POST" and request.content_type == "multipart/form-data":
-        if parsed or handler is None:
-            return rejection_response(request, validate_request(request, spec), spec)
-    elif not parsed and handler is None:
+    else:
         _install_handler(request, spec)
-    return None
 
 
 def _installed_handler(request: HttpRequest) -> ValidatingUploadHandler | None:
@@ -78,7 +103,11 @@ def _install_handler(request: HttpRequest, spec: ViewSpec) -> None:
     from .handlers import ValidatingUploadHandler
 
     inner = list(request.upload_handlers)
-    request.upload_handlers = [ValidatingUploadHandler(request, inner=inner, spec=spec)]
+    # Not through the public setter: it refuses once ``_files`` is set, although nothing
+    # may have read the body yet (see _check).
+    setattr(request, "_upload_handlers", [ValidatingUploadHandler(request, inner=inner, spec=spec)])  # noqa: B010
+    if _installed_handler(request) is None:  # never go on without validation
+        raise RuntimeError("Django did not accept the upload handler that validates files")
 
 
 async def _acheck(request: HttpRequest, spec: ViewSpec) -> HttpResponse | None:

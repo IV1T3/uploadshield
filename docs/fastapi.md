@@ -115,7 +115,8 @@ What it checks:
 - every file part, except fields the route validates itself with `file()`/`files()`
   (found anywhere in the route's dependency tree), so the endpoint's own policy always
   wins. `file()` exempts only the part FastAPI hands it (the last one of its field);
-  further parts with the same name are checked here;
+  further parts with the same name are checked here. A dependency of a shield with a
+  laxer `mode` (`report` or `off` under an enforcing safety net) exempts nothing;
 - parts **without a filename** sent to a field the route declares as `File()`
   (FastAPI would pass their content to a `bytes` parameter): they are checked as files
   and refused for their missing name;

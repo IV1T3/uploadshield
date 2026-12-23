@@ -6,6 +6,7 @@ import importlib.util
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TextIO
 
+from uploadshield.checks.image import ImageIntegrity
 from uploadshield.core.types import format_size
 from uploadshield.core.violations import Code
 
@@ -39,7 +40,7 @@ _HIGHLIGHTS = (
     "magika_label",
     "read_as",
 )
-#: Optional dependencies without which a component silently does nothing.
+#: Optional dependencies without which a component cannot work.
 _NEEDS: dict[str, tuple[str, str]] = {
     "ImageIntegrity": ("PIL", "images"),
     "ReencodeImage": ("PIL", "images"),
@@ -49,11 +50,18 @@ _NEEDS: dict[str, tuple[str, str]] = {
 
 
 def missing_dependency(component: Check | Sanitizer) -> str | None:
-    """The extra a check or sanitizer needs but cannot find (it is then inactive)."""
+    """The extra a check or sanitizer needs but cannot find."""
     needed = _NEEDS.get(type(component).__name__)
     if needed is None or importlib.util.find_spec(needed[0]) is not None:
         return None
     return needed[1]
+
+
+def effect_of_missing(component: Check | Sanitizer) -> str:
+    """What a component does without its extra: it refuses files unless told otherwise."""
+    if isinstance(component, ImageIntegrity) and component.allow_without_pillow:
+        return "does nothing"
+    return "refuses the files it applies to"
 
 
 class Reporter(Protocol):

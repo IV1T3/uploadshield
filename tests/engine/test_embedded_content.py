@@ -6,7 +6,7 @@ import pytest
 
 from tests.support import corpus
 from tests.support.engine import codes
-from uploadshield import presets
+from uploadshield import Policy, Upload, presets, validate
 from uploadshield.checks import (
     EmbeddedContent,
 )
@@ -220,3 +220,52 @@ def test_text_scanning_options() -> None:
     assert codes(php, "a.txt", off) == ()
     capped = presets.DOCUMENTS.replace(content_checks=(EmbeddedContent(max_scan_bytes=10),))
     assert codes(php, "a.txt", capped) == ("check_failed",)  # never "scanned in part"
+
+
+def test_pdf_with_php_or_an_appended_archive() -> None:
+    php = corpus.pdf() + b"\n<?php system($_GET[0]); ?>"
+    phar = corpus.pdf() + b"\n<?php __HALT_COMPILER(); ?>"
+    joined = corpus.pdf() + corpus.build_zip({"a.txt": b"x"})
+    assert codes(php, "a.pdf") == ("embedded_code",)
+    assert codes(phar, "a.pdf") == ("embedded_code",)
+    assert codes(joined, "a.pdf") == ("polyglot",)
+    lax = presets.PDF.replace(content_checks=(EmbeddedContent(scan_pdf=False),))
+    assert [codes(data, "a.pdf", lax) for data in (php, phar, joined)] == [(), (), ()]
+    assert codes(corpus.pdf(b"(short tags <? and <script> in a text)"), "a.pdf") == ()
+
+
+EPUB_POLICY = Policy(allowed_types={"application/epub+zip"})
+
+
+def page(body: str) -> bytes:
+    return f'<html xmlns="http://www.w3.org/1999/xhtml"><body>{body}</body></html>'.encode()
+
+
+@pytest.mark.parametrize("name", ["OEBPS/c1.xhtml", "OEBPS/page.dat"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<script>alert(1)</script>",
+        '<script src="x.js"/>',
+        '<p onclick="alert(1)">x</p>',
+        '<a href="javascript:alert(1)">x</a>',
+    ],
+)
+def test_epub_pages_with_scripts(name: str, body: str) -> None:
+    book = corpus.epub(extra={name: page(body)})
+    result = validate(Upload.from_bytes(book, "a.epub"), EPUB_POLICY)
+    assert result.codes == ("embedded_code",)
+    assert result.violations[0].details["member"] == name
+    lax = EPUB_POLICY.replace(content_checks=(EmbeddedContent(scan_epub=False),))
+    assert codes(book, "a.epub", lax) == ()
+
+
+def test_epub_pages_in_utf_16_and_ordinary_ones() -> None:
+    hidden = page("<script>alert(1)</script>").decode().encode("utf-16")
+    assert codes(corpus.epub(extra={"a.xhtml": hidden}), "a.epub", EPUB_POLICY) == (
+        "embedded_code",
+    )
+    text = page('<h1>On scripts</h1><p>javascript, onclick=, <a href="c2.xhtml">next</a></p>')
+    assert codes(corpus.epub(extra={"a.xhtml": text}), "a.epub", EPUB_POLICY) == ()
+    tight = EPUB_POLICY.replace(content_checks=(EmbeddedContent(max_page_bytes=100),))
+    assert codes(corpus.epub(extra={"a.xhtml": text * 3}), "a.epub", tight) == ("check_failed",)

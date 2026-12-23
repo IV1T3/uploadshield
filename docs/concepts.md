@@ -129,15 +129,15 @@ When uploadshield cannot be sure, the file is refused:
   `check_failed` with `details["reason"] == "too_large"`. It is not skipped.
 - An unreachable virus scanner is `scanner_unavailable`, unless you explicitly set
   `ClamAV(fail_open=True)`.
+- Images that cannot be decoded are refused: all of them without Pillow
+  (`uv add "uploadshield[images]"`), HEIC without a Pillow plugin, AVIF with a Pillow
+  built without it.
 - Encrypted archives and PDFs cannot be inspected and are refused unless you allow
   them.
 - An object stream in a PDF that cannot be decoded is refused rather than ignored.
 
 What failing closed does **not** cover, because nothing is inspected:
 
-- A check whose optional dependency is missing does nothing: without Pillow
-  (`uv add "uploadshield[images]"`) images are not decoded, and AVIF and HEIC also need
-  Pillow's plugins. Django's system checks and the command line warn about this.
 - 7-Zip and RAR archives are detected but not opened; wildcards never match them and
   no preset allows them. ZIP and tar archives (plain, gzip, bzip2, xz) are opened.
 - The contents of archive members are not validated against a policy; only their names,

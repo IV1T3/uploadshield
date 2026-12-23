@@ -15,6 +15,7 @@ from uploadshield.core.types import KiB, MiB
 from uploadshield.core.upload import ContentTooLargeError
 from uploadshield.core.violations import Code, Violation
 
+from ._targets import is_absolute, is_network_share
 from ._xmltext import checkable_encoding, declares_dtd, detected_encoding, starts_as_xml
 
 if TYPE_CHECKING:
@@ -41,7 +42,18 @@ OFFICE_ZIP_TYPES = frozenset(
 
 #: Relationship types that make Office fetch and run or embed remote content
 #: ("remote template injection").  Plain hyperlinks are external too but harmless.
-_REMOTE_RELATIONSHIPS = frozenset({"attachedtemplate", "oleobject", "frame", "subdocument"})
+_REMOTE_RELATIONSHIPS = frozenset(
+    {"attachedtemplate", "oleobject", "frame", "subdocument", "afchunk"}
+)
+#: Relationship types that nothing follows without asking: hyperlinks, and the links
+#: between workbooks, which offices keep on file servers.  Any other one that names a
+#: network share is opened with the document and gives the user's credentials away.
+_ASKED_RELATIONSHIPS = frozenset(
+    {
+        "hyperlink", "externallink", "externallinkpath", "xlpathmissing", "xlstartup",
+        "xlalternatestartup", "xllibrary",
+    }
+)  # fmt: skip
 #: Relationship types of the parts that hold macros, whatever those parts are called.
 _MACRO_RELATIONSHIPS = frozenset(
     {"vbaproject", "vbaprojectsignature", "wordvbadata", "xlmacrosheet", "xlintlmacrosheet"}
@@ -70,6 +82,34 @@ _ELEMENTS = {
 _TRIGGERS = (b"instrtext", b"fldsimple", b"ddelink", b"|")
 _PIPE_REFERENCE = re.compile(rb"&#(?:124;|x7c;|0|x0)")
 _TRIGGER_OVERLAP = 16
+#: The same for OpenDocument, by element names without prefix.  A listener runs a macro (or
+#: a program) on an event such as opening the document; these elements are live links to
+#: another application; and those load what they link to into the document.
+_ODF_LISTENER = "event-listener"
+_ODF_DDE = frozenset({"dde-connection-decl", "dde-connection", "dde-source", "dde-link"})
+_ODF_LOADING = frozenset(
+    {
+        "object", "object-ole", "section-source", "table-source", "cell-range-source",
+        "floating-frame", "plugin", "applet",
+    }
+)  # fmt: skip
+#: Links that are only followed when somebody clicks them.
+_ODF_CLICKED = frozenset(
+    {"a", "area-rectangle", "area-circle", "area-polygon", "button", "image-button", "form"}
+)
+_ODF_ACTIONS = frozenset({"execute", "macro"})  # of a presentation's event listener
+#: Links that run a macro or an office command instead of opening something.
+_ODF_COMMAND = re.compile(
+    r"(?:vnd\.sun\.star\.(?:script|expand)|vnd\.libreoffice\.command|macro|service|slot|\.uno):",
+    re.IGNORECASE,
+)
+_REMOTE_URL = re.compile(r"(?:https?|ftp|dav|webdav)s?:", re.IGNORECASE)
+_ODF_PACKAGE = "vnd.sun.star.package:"  # a member of the document itself
+_ODF_DDE_FORMULA = re.compile(r"(?<![\w.])dde\s*\(|^\s*msoxl:[^|]*\|[^!]*!", re.IGNORECASE)
+#: Attribute names cannot be written with character references, their values can.
+_ODF_TRIGGERS = (b"href", b"event-listener", b"dde-", b"encryption-data")
+_ODF_FORMULA = re.compile(rb"dde\s*\(|msoxl:")
+_ODF_TYPES = "application/vnd.oasis.opendocument."
 #: Limits on what is parsed.  An XML parser reports every element to Python and keeps
 #: state for every open one, so what it may be made to do is bounded: a document nested
 #: deeper, with a single piece of markup larger, or with more elements in the parts that
@@ -137,6 +177,8 @@ _DATA_CELL = re.compile(
 #: Longer than any cell a spreadsheet accepts (Excel: 32,767 characters), so a cell cut
 #: by a chunk boundary is seen whole in the next window.
 _CSV_OVERLAP = 128 * KiB
+#: Text that spreadsheets open as a sheet (the rules above know tabs as delimiters).
+_DELIMITED_TYPES = frozenset({"text/csv", "text/tab-separated-values"})
 _VBA_PROJECT_UTF16 = "_VBA_PROJECT".encode("utf-16-le")
 _OLE_SCAN_CHUNK = 4 * MiB
 
@@ -293,8 +335,53 @@ class _Part:
             self.macros = True
             raise _Found
         external = _attribute(attributes, "targetmode").strip().lower() == "external"
-        if external and kind in _REMOTE_RELATIONSHIPS and len(self.remote) < 10:
-            self.remote.append(_attribute(attributes, "target")[:200])
+        if not external or len(self.remote) >= 10:
+            return
+        target = _attribute(attributes, "target")
+        if kind in _REMOTE_RELATIONSHIPS or (
+            kind not in _ASKED_RELATIONSHIPS and is_network_share(target)
+        ):
+            self.remote.append(target[:200])
+
+
+class _OdfPart(_Part):
+    """What one XML part of an OpenDocument file asks an office application to do."""
+
+    def start(self, name: str, attributes: dict[str, str]) -> None:
+        super().start(name, attributes)
+        local = name.rpartition(":")[2]
+        if local in _ODF_DDE:
+            self.dde_link = True
+            raise _Found
+        if local == "encryption-data":  # in the manifest: a member is encrypted
+            raise _Uncheckable("encrypted")
+        if local == _ODF_LISTENER:
+            self._listener(attributes)
+        for attribute, value in attributes.items():
+            if attribute.endswith("href"):
+                self._link(local, value.strip())
+            elif attribute.endswith("formula") and _ODF_DDE_FORMULA.search(value):
+                self.dde_link = True
+                raise _Found
+
+    def _listener(self, attributes: dict[str, str]) -> None:
+        # In a presentation, a click may also just show the next slide.
+        action = _attribute(attributes, "action").strip().lower()
+        if not action or action in _ODF_ACTIONS or _attribute(attributes, "macro-name"):
+            self.macros = True
+            raise _Found
+
+    def _link(self, element: str, target: str) -> None:
+        if _ODF_COMMAND.match(target):
+            self.macros = True
+            raise _Found
+        if element in _ODF_CLICKED or target.lower().startswith(_ODF_PACKAGE):
+            return
+        remote = (element in _ODF_LOADING and is_absolute(target)) or is_network_share(target)
+        # A template is looked up when the document opens; most name a local file.
+        remote = remote or (element == "template" and _REMOTE_URL.match(target) is not None)
+        if remote and len(self.remote) < 10:
+            self.remote.append(target[:200])
 
 
 def _refuse_doctype(*_: object) -> None:
@@ -337,15 +424,23 @@ def _parse(chunks: Iterable[bytes], part: _Part) -> None:
     part.finish()
 
 
-def _may_matter(pieces: Iterable[bytes], encoding: str) -> bool:
+def _may_matter(pieces: Iterable[bytes], encoding: str, *, odf: bool) -> bool:
     """Whether a part contains anything that could make :class:`_Part` find something
     (see ``_TRIGGERS``): a quick search of its bytes, UTF-16 read as such."""
+    triggers = _ODF_TRIGGERS if odf else _TRIGGERS
+    pattern = _ODF_FORMULA if odf else _PIPE_REFERENCE
+    formula = reference = False  # an ODF formula may be spelled with references
     decoder = codecs.getincrementaldecoder(encoding)("replace") if "16" in encoding else None
     carry = b""
     for piece in pieces:
         window = (carry + (decoder.decode(piece).encode("utf-8") if decoder else piece)).lower()
-        if any(trigger in window for trigger in _TRIGGERS) or _PIPE_REFERENCE.search(window):
+        if any(trigger in window for trigger in triggers) or pattern.search(window):
             return True
+        if odf:
+            formula = formula or b"formula" in window
+            reference = reference or b"&#" in window
+            if formula and reference:
+                return True
         carry = window[-_TRIGGER_OVERLAP:]
     return False
 
@@ -371,7 +466,8 @@ def _read_part(file: InspectedFile, entry: zipfile.ZipInfo, part: _Part) -> bool
         pieces = (head,) if more is None else itertools.chain((head, more), chunks)
         # Relationship parts are small and always read; any other part only if it
         # holds something that could matter.
-        if not part.relationships and not _may_matter(pieces, encoding):
+        odf = isinstance(part, _OdfPart)
+        if not part.relationships and not _may_matter(pieces, encoding, odf=odf):
             return True
     finally:
         chunks.close()
@@ -398,8 +494,14 @@ def _csv_chunks(file: InspectedFile) -> Iterator[bytes]:
 @dataclass(frozen=True, slots=True)
 class OfficeMacros(Check):
     """Refuse Office documents with VBA macros, ActiveX controls, DDE (Word fields, Excel
-    links and formulas, and formulas in CSV files, which open in Excel) or remote
-    templates.
+    links and formulas, and formulas in CSV and TSV files, which open in Excel), remote
+    templates, or images and media on a network share (opening the document would send
+    the user's credentials there).
+
+    In OpenDocument files that means Basic and other scripts, event listeners and links
+    that run a macro or a command, DDE links and formulas, and objects, sections and
+    tables loaded from outside the document.  Encrypted ones cannot be checked and are
+    refused.
 
     The parts of a document are read with an XML parser, whatever they are called:
     which part plays which role is decided by the document's relationships, not by its
@@ -409,7 +511,7 @@ class OfficeMacros(Check):
     1,000 deep, a single tag or comment of more than 1 MiB, or more than 5 million
     elements in the parts that hold a field, a DDE link or a "|".
 
-    In CSV files, formulas that fetch or send data (``HYPERLINK``, ``WEBSERVICE``,
+    In CSV and TSV files, formulas that fetch or send data (``HYPERLINK``, ``WEBSERVICE``,
     ``IMPORTXML``, ...) are refused too (``block_data_formulas``).
 
     For legacy OLE2 files (``.doc``/``.xls``) the presence of a ``_VBA_PROJECT``
@@ -430,14 +532,14 @@ class OfficeMacros(Check):
         return file_type is not None and (
             file_type.mime in OFFICE_ZIP_TYPES
             or file_type.container == "ole"
-            or file_type.mime == "text/csv"
+            or file_type.mime in _DELIMITED_TYPES
         )
 
     def run(self, file: InspectedFile) -> Iterator[Violation]:
         file_type = file.file_type
         if file_type is not None and file_type.container == "ole":
             yield from self._run_ole(file)
-        elif file_type is not None and file_type.mime == "text/csv":
+        elif file_type is not None and file_type.mime in _DELIMITED_TYPES:
             yield from self._run_csv(file)
         else:
             yield from self._run_zip(file)
@@ -474,6 +576,8 @@ class OfficeMacros(Check):
             return
         remote: list[str] = []
         unchecked: list[str] = []
+        odf = file.file_type is not None and file.file_type.mime.startswith(_ODF_TYPES)
+        kind = _OdfPart if odf else _Part
         elements = _MAX_ELEMENTS  # for all the parts that have to be parsed, together
         # Every entry is read, also when names repeat: readers pick either one.
         for entry in entries:
@@ -484,7 +588,7 @@ class OfficeMacros(Check):
             if relationships and entry.file_size > self.max_part_bytes:
                 # Unreadable means unchecked: refuse rather than skip (fails closed).
                 raise ContentTooLargeError(f"{name} exceeds {self.max_part_bytes} bytes")
-            part = _Part(relationships=relationships, elements=elements)
+            part = kind(relationships=relationships, elements=elements)
             try:
                 if not _read_part(file, entry, part):
                     continue

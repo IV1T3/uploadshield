@@ -224,3 +224,54 @@ def test_mounted_applications_need_their_own_safety_net() -> None:
     client = TestClient(app)
     assert client.post("/v1/upload", **multipart(("file", "cat.png", PHP))).status_code == 200
     assert client.post("/v2/upload", **multipart(("file", "cat.png", PHP))).status_code == 415
+
+
+@pytest.mark.parametrize("mode", ["report", "off"])
+def test_a_laxer_field_shield_does_not_exempt_its_field(mode: str) -> None:
+    app = FastAPI(dependencies=[Depends(UploadShield().all_files())])
+    lax = UploadShield(mode=mode)
+
+    @app.post("/one")
+    async def one(file: Annotated[UploadFile, Depends(lax.file("images"))]):
+        return {"name": file.filename}
+
+    @app.post("/many")
+    async def many(files: Annotated[list[UploadFile], Depends(lax.files("images"))]):
+        return {"names": [f.filename for f in files]}
+
+    client = TestClient(app)
+    assert client.post("/one", files={"file": ("a.png", PHP)}).status_code == 415
+    assert client.post("/many", files={"files": ("a.png", PHP)}).status_code == 415
+    assert client.post("/one", files={"file": ("a.png", corpus.png())}).status_code == 200
+
+
+def test_a_nameless_part_for_a_validation_alias_is_checked() -> None:
+    app = FastAPI(dependencies=[Depends(UploadShield().all_files())])
+
+    @app.post("/")
+    async def endpoint(data: Annotated[bytes, File(validation_alias="document")]):
+        return {"size": len(data)}
+
+    head = b'--B\r\nContent-Disposition: form-data; name="document"\r\n\r\n'
+    response = TestClient(app).post(
+        "/",
+        content=head + PHP + b"\r\n--B--\r\n",
+        headers={"Content-Type": "multipart/form-data; boundary=B"},
+    )
+    # The oldest FastAPI ignores the alias and misses the field: 422, nothing gets through.
+    assert response.status_code in (400, 415, 422), response.text
+
+
+def test_missing_pillow_is_logged_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from uploadshield.checks import ImageIntegrity
+
+    monkeypatch.setattr(ImageIntegrity, "missing_dependencies", classmethod(lambda cls: ("PIL",)))
+    shield = UploadShield()
+    shield.file("images")
+    shield.files("images")
+    assert [r.getMessage() for r in caplog.records if "PIL is not installed" in r.getMessage()] == [
+        "Upload policy 'images' uses ImageIntegrity, but PIL is not installed: files it "
+        "applies to are refused"
+    ]

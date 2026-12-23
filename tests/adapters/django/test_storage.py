@@ -319,3 +319,23 @@ def test_files_renamed_after_validation_are_judged_again(
         "saved": "renamed.pdf"
     }
     assert storage.exists("renamed.pdf")
+
+
+@pytest.mark.parametrize(
+    "name", ["./docs/a.png", "docs//a.png", "x/../docs/a.png", ".\\docs\\a.png"]
+)
+def test_path_policies_follow_the_path_that_is_written(
+    storage: ValidatingStorage, name: str
+) -> None:
+    # All of these are stored in docs/, whose policy takes PDF files only.
+    with pytest.raises(UploadRejected):
+        storage.save(name, ContentFile(corpus.png()))
+    assert not storage.exists("docs/a.png")
+
+
+def test_text_content_is_judged_as_the_bytes_it_is_stored_as(storage: ValidatingStorage) -> None:
+    text = "caf\u00e9, na\u00efve\n"
+    with storage.open(storage.save("note.txt", ContentFile(text))) as stored:
+        assert stored.read() == text.encode()
+    with pytest.raises(UploadRejected):
+        storage.save("note.txt", ContentFile("<?php system($_GET[0]); ?>"))

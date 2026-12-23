@@ -483,3 +483,53 @@ def test_the_structure_is_read_in_linear_time(unit: bytes) -> None:
     started = time.perf_counter()
     validate(Upload.from_bytes(flood, "a.pdf"), presets.PDF)
     assert time.perf_counter() - started < 3
+
+
+SHARES = [
+    rb"(\\\\evil.example\\share\\x.pdf)",
+    rb"(\134\134evil.example\134share\134x.pdf)",
+    b"(//evil.example/share/x.pdf)",
+    b"(file://evil.example/share/x.pdf)",
+    b"<5C5C 6576696C 5C 73>",
+    b"<FEFF005C005C006500760069006C005C0073>",
+]
+
+
+def goto(file: bytes, *, where: str = "object") -> bytes:
+    action = b"<</Type/Annot/Subtype/Link/A<</S/GoToR/D[0/Fit]/F " + file + b">>>>"
+    if where == "object":
+        return corpus.pdf(action)
+    packed = zlib.compress(b"9 0 " + action)
+    return corpus.pdf(
+        b"<</Type/ObjStm/N 1/First 4/Filter/FlateDecode/Length %d>>\nstream\n" % len(packed)
+        + packed
+        + b"\nendstream"
+    )
+
+
+@pytest.mark.parametrize("where", ["object", "object stream"])
+@pytest.mark.parametrize("file", SHARES)
+def test_pdf_links_to_a_network_share(file: bytes, where: str) -> None:
+    result = validate(Upload.from_bytes(goto(file, where=where), "a.pdf"), presets.PDF)
+    assert result.codes == ("pdf_active_content",)
+    assert result.violations[0].details["keywords"] == ["GoToR"]
+    lax = presets.PDF.replace(content_checks=(PdfActiveContent(block_network_shares=False),))
+    assert codes(goto(file, where=where), "a.pdf", lax) == ()
+
+
+@pytest.mark.parametrize(
+    "file", [b"(chapter2.pdf)", b"(../other/x.pdf)", b"(file:///C:/docs/x.pdf)", b"(// a comment)"]
+)
+def test_pdf_links_to_other_documents_are_fine(file: bytes) -> None:
+    assert codes(goto(file), "a.pdf") == ()
+
+
+def test_pdf_images_do_not_look_like_network_shares() -> None:
+    # Two slashes after a bracket occur by chance every 16 MB of compressed data.
+    import random
+
+    from uploadshield.checks.pdf import _names_share
+
+    rng = random.Random(20261223)
+    assert not any(_names_share(rng.randbytes(1_000_000)) for _ in range(20))
+    assert not _names_share(b"(//" + bytes(range(128, 160)) + b"/x)")

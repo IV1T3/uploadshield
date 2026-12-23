@@ -196,3 +196,64 @@ def test_method_decorator_on_reject_reaches_handler400(client: Client) -> None:
     response = client.post("/method-on-reject/", {"file": upload("cat.png", corpus.png())})
     assert response.status_code == 418
     assert response.content == b"teapot"
+
+
+# --------------------------------------------------------------------------- #
+# Something reads the request before the decorator runs (security review, 2026-12)
+# --------------------------------------------------------------------------- #
+
+MULTIPART_ANY = MULTIPART_CONTENT.replace("form-data", "*")
+
+
+@has_drf
+@pytest.mark.parametrize("handler", ["installed", "decorator only"])
+@pytest.mark.parametrize("view", ["after-post", "after-data"])
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+@pytest.mark.parametrize("content_type", [MULTIPART_CONTENT, MULTIPART_ANY])
+def test_drf_view_after_an_early_read(
+    client: Client, handler: str, view: str, method: str, content_type: str
+) -> None:
+    # Django marks a request it does not parse itself as parsed, with no files in it, as
+    # soon as request.POST is read.  DRF still parses the body: nothing had judged it.
+    def send(name: str, data: bytes) -> Any:
+        body = encode_multipart(BOUNDARY, {"file": upload(name, data)})
+        return client.generic(
+            method, f"/api/{view}/", body, content_type=content_type, headers=JSON
+        )
+
+    with override_settings(**({} if handler == "installed" else without_handler.options)):
+        for name, data in (("a.pdf", HTML), ("shell.php", b"<?php"), ("a.png", corpus.png())):
+            response = send(name, data)  # the image is fine by the default policy only
+            assert response.status_code in (400, 415), response.content
+        good = send("a.pdf", corpus.pdf())
+        assert good.json() == {"files": {"file": ["a.pdf"]}, "validated": True}
+
+
+@has_drf
+@pytest.mark.parametrize("handler", ["installed", "decorator only"])
+@pytest.mark.parametrize("view", ["raw-after-post", "raw-after-data"])
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_drf_raw_upload_after_an_early_read(
+    client: Client, handler: str, view: str, method: str
+) -> None:
+    def send(name: str, data: bytes) -> Any:
+        path = f"/api/{view}/{name}"
+        return client.generic(method, path, data, content_type="application/octet-stream")
+
+    with override_settings(**({} if handler == "installed" else without_handler.options)):
+        for name, data in (("a.pdf", HTML), ("shell.php", b"<?php"), ("a.png", corpus.png())):
+            response = send(name, data)
+            assert response.status_code in (400, 415), response.content
+        good = send("a.pdf", corpus.pdf())
+        assert good.json() == {"files": {"file": ["a.pdf"]}, "validated": True}
+
+
+@has_drf
+@pytest.mark.parametrize("handler", ["installed", "decorator only"])
+def test_drf_data_holds_the_sanitized_file(client: Client, handler: str) -> None:
+    pytest.importorskip("PIL")
+    photo = corpus.jpeg_with_metadata()
+    assert b"Exif" in photo
+    with override_settings(**({} if handler == "installed" else without_handler.options)):
+        response = client.post("/api/sanitized-after-data/", {"file": upload("a.jpg", photo)})
+        assert response.json() == {"FILES": False, "data": False}

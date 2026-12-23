@@ -397,3 +397,33 @@ def test_exposed_details_of_any_kind_are_serialised() -> None:
     assert response.status_code == 400
     (error,) = response.get_json()["files"][0]["errors"]
     assert error["details"] == {"tags": ["a", "b"], "head": "00ff"}
+
+
+def test_missing_pillow_is_logged_at_startup(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from uploadshield.checks import ImageIntegrity
+
+    UploadShield(Flask("complete"))
+    assert "is not installed" not in caplog.text
+    monkeypatch.setattr(ImageIntegrity, "missing_dependencies", classmethod(lambda cls: ("PIL",)))
+    UploadShield(Flask("incomplete"))
+    assert "PIL is not installed" in caplog.text
+
+
+def test_formats_pillow_cannot_decode_are_logged_at_startup(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from PIL import Image
+
+    from uploadshield import Policy
+
+    Image.init()
+    monkeypatch.delitem(Image.OPEN, "HEIF", raising=False)
+    UploadShield(Flask("presets"))
+    assert "cannot decode" not in caplog.text
+    photos = Policy(name="photos", allowed_types={"image/jpeg", "image/heic"})
+    app = Flask("photos")
+    app.config["UPLOADSHIELD"] = {"POLICIES": {"photos": photos}}
+    UploadShield(app)
+    assert "'photos' allows image/heic, but the installed Pillow cannot decode" in caplog.text

@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import gzip
+import io
+import struct
+import tarfile
+import tracemalloc
+import zipfile
+import zlib
+from typing import Any
+
 import pytest
 
 from tests.support import corpus
 from tests.support.engine import codes
-from uploadshield import Policy
+from uploadshield import Policy, Upload, presets, validate
 from uploadshield.checks import (
     ArchiveSafety,
 )
@@ -352,3 +361,255 @@ def test_wildcards_never_match_archives_that_cannot_be_inspected() -> None:
     assert (
         codes(corpus.SEVEN_ZIP, "a.7z", Policy(allowed_types={"application/x-7z-compressed"})) == ()
     )
+
+
+# --------------------------------------------------------------------------- #
+# Headers that cost memory (security review, 2026-12)
+# --------------------------------------------------------------------------- #
+
+TAR_POLICY = Policy(allowed_types={"application/gzip", "application/x-tar"})
+
+
+def reason(data: bytes, name: str, policy: Policy) -> tuple[str, Any]:
+    result = validate(Upload.from_bytes(data, name), policy)
+    if result.ok:
+        return "", None
+    return str(result.violations[0].code), result.violations[0].details.get("reason")
+
+
+def tar_with_extended_header(kind: bytes, body: bytes, *, copies: int = 1) -> bytes:
+    header = tarfile.TarInfo("header")
+    header.type, header.size = kind, len(body)
+    member = tarfile.TarInfo("a.txt").tobuf(tarfile.USTAR_FORMAT)
+    padding = bytes(-len(body) % 512)
+    return (header.tobuf(tarfile.USTAR_FORMAT) + body + padding + member) * copies + bytes(1024)
+
+
+def pax_records(count: int) -> bytes:
+    return b"".join(b"%d %07d=\n" % (len(b"%07d=" % i) + 4, i) for i in range(count))
+
+
+@pytest.mark.parametrize("kind", [tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.GNUTYPE_LONGNAME])
+def test_a_huge_tar_header_costs_no_memory(kind: bytes) -> None:
+    # tarfile holds a header in memory at twenty times its size before a member of it can
+    # be counted: 0.1 MB of upload used to take 770 MB.
+    archive = gzip.compress(tar_with_extended_header(kind, pax_records(1_000_000)))
+    assert len(archive) < 3_000_000
+    for data, name, policy in (
+        (archive, "a.tar.gz", TAR_POLICY),
+        (corpus.ooxml("docx", extra={"word/media/a.tgz": archive}), "a.docx", presets.DEFAULT),
+    ):
+        tracemalloc.start()
+        try:
+            assert reason(data, name, policy) == ("archive_bomb", "headers")
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 40_000_000
+
+
+def test_many_tar_headers_share_one_budget() -> None:
+    policy = TAR_POLICY.replace(content_checks=(ArchiveSafety(max_entries=100),))
+    one = tar_with_extended_header(tarfile.XHDTYPE, pax_records(40_000))
+    assert reason(gzip.compress(one), "a.tgz", policy) == ("", None)
+    many = tar_with_extended_header(tarfile.XHDTYPE, pax_records(40_000), copies=20)
+    assert reason(gzip.compress(many), "a.tgz", policy) == ("archive_bomb", "headers")
+
+
+def test_global_tar_records_do_not_multiply() -> None:
+    # tarfile copies every global record for every member.
+    archive = tar_with_extended_header(tarfile.XGLTYPE, pax_records(2_000))
+    assert reason(archive, "a.tar", TAR_POLICY) == ("archive_bomb", "headers")
+    assert (
+        codes(tar_with_extended_header(tarfile.XGLTYPE, pax_records(5)), "a.tar", TAR_POLICY) == ()
+    )
+
+
+def test_a_zip_directory_is_counted_before_it_is_read() -> None:
+    entry = struct.pack(
+        "<4sBBHHHHHIIIHHHHHII", b"PK\1\2", 20, 3, 20, 0, 0, 0, 33, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0
+    )  # fmt: skip
+    count = 200_000
+    directory = (entry + b"a") * count
+    local = b"PK\3\4" + bytes(26)
+    end = struct.pack("<4sHHHHIIH", b"PK\5\6", 0, 0, 1, 1, len(directory), len(local), 0)
+    flood = local + directory + end  # and the end record claims a single entry
+    for data in (flood, corpus.build_zip({"inner.zip": flood})):
+        tracemalloc.start()
+        try:
+            assert codes(data, "a.zip", ZIP_POLICY.replace(max_size=None)) == ("archive_bomb",)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 40_000_000
+
+
+# --------------------------------------------------------------------------- #
+# What an extractor that reads a ZIP as a stream sees (security review, 2026-12)
+# --------------------------------------------------------------------------- #
+
+PHP = b"<?php system($_GET[0]);"
+
+
+def local_entry(name: bytes, data: bytes, *, extra: bytes = b"") -> bytes:
+    sizes = (zlib.crc32(data), len(data), len(data), len(name), len(extra))
+    return struct.pack("<4sHHHHHIIIHH", b"PK\3\4", 20, 0, 0, 0, 33, *sizes) + name + extra + data
+
+
+def central_entry(name: bytes, data: bytes, offset: int, *, extra: bytes = b"") -> bytes:
+    sizes = (zlib.crc32(data), len(data), len(data), len(name), len(extra))
+    head = struct.pack("<4sBBHHHHHIIIHH", b"PK\1\2", 20, 3, 20, 0, 0, 0, 33, *sizes)
+    return head + struct.pack("<HHHII", 0, 0, 0, 0, offset) + name + extra
+
+
+def assemble(
+    *, before: bytes = b"", after: bytes = b"", tail: bytes = b"", comment: bytes = b"",
+    local_extra: bytes = b"", central_extra: bytes = b"",
+) -> bytes:  # fmt: skip
+    """One member, a.txt, listed correctly - and other bytes around it."""
+    member = local_entry(b"a.txt", b"hello", extra=local_extra)
+    body = before + member + after
+    directory = central_entry(b"a.txt", b"hello", len(before), extra=central_extra)
+    end = struct.pack(
+        "<4sHHHHIIH", b"PK\5\6", 0, 0, 1, 1, len(directory), len(body), len(comment)
+    )  # fmt: skip
+    return body + directory + end + comment + tail
+
+
+HIDDEN = local_entry(b"shell.php", PHP)
+
+
+@pytest.mark.parametrize("verify_sizes", [True, False])
+@pytest.mark.parametrize(
+    "archive",
+    [
+        assemble(before=HIDDEN),
+        assemble(after=HIDDEN),
+        assemble(comment=HIDDEN),
+        corpus.build_zip({"shell.php": PHP}) + corpus.build_zip({"a.txt": b"hello"}),
+    ],
+    ids=["in front", "before the directory", "in the comment", "two archives"],
+)
+def test_members_the_directory_does_not_list(archive: bytes, verify_sizes: bool) -> None:
+    policy = ZIP_POLICY.replace(content_checks=(ArchiveSafety(verify_sizes=verify_sizes),))
+    assert reason(archive, "a.zip", policy) == ("archive_corrupt", "unlisted data")
+    nested = corpus.build_zip({"inner.zip": archive})
+    assert reason(nested, "a.zip", ZIP_POLICY) == ("archive_corrupt", "unlisted data")
+
+
+def test_harmless_data_between_members_is_fine() -> None:
+    signing_block = b"APK Sig Block 42" * 20
+    for archive in (
+        assemble(),
+        assemble(after=signing_block),
+        assemble(comment=b"made by hand"),
+    ):
+        assert codes(archive, "a.zip", ZIP_POLICY) == ()
+
+
+@pytest.mark.parametrize(
+    ("offset", "value"),
+    [(6, 1), (8, 8), (14, 1), (18, 4), (22, 4)],
+    ids=["encrypted", "method", "crc", "packed size", "size"],
+)
+def test_headers_that_contradict_the_directory(offset: int, value: int) -> None:
+    archive = bytearray(assemble())
+    struct.pack_into("<H", archive, offset, value)
+    policy = ZIP_POLICY.replace(content_checks=(ArchiveSafety(verify_sizes=False),))
+    assert reason(bytes(archive), "a.zip", policy) == ("archive_corrupt", "header mismatch")
+    assert codes(bytes(archive), "a.zip", ZIP_POLICY) == ("archive_corrupt",)
+
+
+def test_stored_data_that_ends_early_for_a_stream_reader() -> None:
+    # With the sizes after the data, a stream reader looks for the next signature: what
+    # follows it inside the data would be read as another member.
+    def stream(data: bytes) -> bytes:
+        out = Unseekable()
+        with zipfile.ZipFile(out, "w") as archive:
+            archive.writestr("a.bin", data)
+        return bytes(out.written)
+
+    assert codes(stream(b"harmless"), "a.zip", ZIP_POLICY) == ()
+    split = b"x" + struct.pack("<4sIII", b"PK\7\x08", zlib.crc32(b"x"), 1, 1) + HIDDEN
+    assert reason(stream(split), "a.zip", ZIP_POLICY) == ("archive_corrupt", "header mismatch")
+
+
+class Unseekable(io.RawIOBase):
+    def __init__(self) -> None:
+        self.written = bytearray()
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: Any) -> int:
+        self.written += bytes(data)
+        return len(data)
+
+
+def test_archives_written_as_a_stream_or_with_zip64_are_fine() -> None:
+    for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+        for target in (Unseekable(), io.BytesIO()):
+            with zipfile.ZipFile(target, "w", method) as archive:
+                archive.writestr("a.txt", b"text " * 500)
+                with archive.open("b.txt", "w", force_zip64=True) as member:
+                    member.write(b"more")
+            data = bytes(target.written if isinstance(target, Unseekable) else target.getvalue())
+            assert codes(data, "a.zip", ZIP_POLICY) == ()
+
+
+def unicode_path(name: bytes) -> bytes:
+    field = b"\x01" + struct.pack("<I", zlib.crc32(b"a.txt")) + name
+    return struct.pack("<HH", 0x7075, len(field)) + field
+
+
+@pytest.mark.parametrize("header", ["local_extra", "central_extra"])
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
+        (b"shell.php", "archive_dangerous_member"),
+        (b"../../x.txt", "archive_unsafe_path"),
+        ("\u00fcbung.txt".encode(), ""),
+    ],
+)
+def test_unicode_path_fields_are_names_too(header: str, name: bytes, code: str) -> None:
+    # Info-ZIP, libarchive and others extract the member under this name.
+    archive = assemble(**{header: unicode_path(name)})
+    assert codes(archive, "a.zip", ZIP_POLICY) == ((code,) if code else ())
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "a.%70hp",
+        f"a.{chr(0xFF50)}{chr(0xFF48)}{chr(0xFF50)}",
+        "x.library-ms",
+        "x.searchConnector-ms",
+        "x.theme",
+        "x.rdp",
+        "x.msix",
+        "x.xlam",
+        "x.php9",
+    ],
+)
+def test_more_dangerous_member_names(name: str) -> None:
+    assert codes(corpus.zip_with_member_name(name), "a.zip", ZIP_POLICY) == (
+        "archive_dangerous_member",
+    )
+
+
+@pytest.mark.parametrize("name", ["dark.theme.css", "100%.txt", "theme", "rdp/readme.txt"])
+def test_ordinary_member_names(name: str) -> None:
+    assert codes(corpus.zip_with_member_name(name), "a.zip", ZIP_POLICY) == ()
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_the_local_name_must_match_even_if_contents_are_not_read(encrypted: bool) -> None:
+    archive = bytearray(assemble())
+    start = archive.find(b"a.txt")
+    archive[start : start + 5] = b"a.php"
+    if encrypted:
+        struct.pack_into("<H", archive, 6, 1)
+        struct.pack_into("<H", archive, archive.find(b"PK\1\2") + 8, 1)
+    check = ArchiveSafety(verify_sizes=False, allow_encrypted=True)
+    policy = ZIP_POLICY.replace(content_checks=(check,))
+    assert reason(bytes(archive), "a.zip", policy) == ("archive_corrupt", "header mismatch")

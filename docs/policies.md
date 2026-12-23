@@ -174,7 +174,7 @@ understands:
 | `PdfActiveContent` | PDF | JavaScript, launch actions, embedded files, XFA forms and forms that submit or import data, encrypted PDFs |
 | `SvgActiveContent` | SVG | scripts, event handlers, `javascript:` links, external references |
 | `EmbeddedContent` | images, audio, video; text files | PHP, script and server-side-include code; polyglots (GIFAR) |
-| `ImageIntegrity` | images Pillow can decode | corrupt images, decompression bombs |
+| `ImageIntegrity` | images | corrupt images, decompression bombs, images Pillow cannot decode |
 
 All options of every check are in [Checks](https://github.com/IV1T3/uploadshield/blob/main/docs/checks.md).
 

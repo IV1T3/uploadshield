@@ -6,6 +6,7 @@ from typing import Any
 
 from django.utils.decorators import method_decorator
 from rest_framework import serializers
+from rest_framework.authentication import BaseAuthentication
 from rest_framework.decorators import (
     api_view,
     authentication_classes,
@@ -13,6 +14,7 @@ from rest_framework.decorators import (
     permission_classes,
 )
 from rest_framework.parsers import FileUploadParser, MultiPartParser
+from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -117,3 +119,64 @@ class SerializerAPI(APIView):
         serializer = DocumentSerializer(data=request.data)
         serializer.is_valid()
         return Response({"errors": serializer.errors})
+
+
+class ReadsPost(BaseAuthentication):
+    """Reads ``request.POST`` like the CSRF check of DRF's ``SessionAuthentication``."""
+
+    def authenticate(self, request: Any) -> None:
+        _ = request._request.POST
+
+
+class ReadsData(BasePermission):
+    """Makes DRF parse the body before the view, as object-level permissions often do."""
+
+    def has_permission(self, request: Any, view: Any) -> bool:
+        return request.data is not None
+
+
+@api_view(["POST", "PUT"])
+@authentication_classes([ReadsPost])
+@permission_classes([])
+@parser_classes([MultiPartParser])
+@validate_uploads("pdf")
+def after_post(request: Any) -> Response:
+    return Response(summary(request))
+
+
+@api_view(["POST", "PUT"])
+@authentication_classes([ReadsPost])
+@permission_classes([])
+@parser_classes([FileUploadParser])
+@validate_uploads("pdf")
+def raw_after_post(request: Any, filename: str) -> Response:
+    return Response(summary(request))
+
+
+@api_view(["POST", "PUT"])
+@authentication_classes([])
+@permission_classes([ReadsData])
+@parser_classes([MultiPartParser])
+@validate_uploads("pdf")
+def after_data(request: Any) -> Response:
+    return Response(summary(request))
+
+
+@api_view(["POST", "PUT"])
+@authentication_classes([])
+@permission_classes([ReadsData])
+@parser_classes([FileUploadParser])
+@validate_uploads("pdf")
+def raw_after_data(request: Any, filename: str) -> Response:
+    return Response(summary(request))
+
+
+@api_view(["POST"])
+@authentication_classes([])
+@permission_classes([ReadsData])
+@parser_classes([MultiPartParser])
+@validate_uploads("sanitized_images")
+def sanitized_after_data(request: Any) -> Response:
+    """Both ways to the file must lead to the sanitized one."""
+    files = {"FILES": request.FILES["file"], "data": request.data["file"]}
+    return Response({how: b"Exif" in file.read() for how, file in files.items()})

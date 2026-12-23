@@ -383,3 +383,23 @@ def test_utf16_svg_is_read() -> None:
     assert codes(benign, "a.svg", SVG_POLICY) == ()
     active = f'{prolog}<svg xmlns="{SVG_NS}" onload="alert(1)"/>'.encode("utf-16")
     assert codes(active, "a.svg", SVG_POLICY) == ("svg_active_content",)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '<use href="data:image/svg+xml;base64,PHN2Zy8+#x"/>',
+        '<a href="data:application/xhtml+xml,x"><text>x</text></a>',
+        '<a href="data: text/xml,x"><text>x</text></a>',
+        "<style>rect{background:image-set('https://evil.example/a.png' 1x)}</style>",
+        "<style>rect{background:-webkit-image-set('//evil.example/a.png' 1x)}</style>",
+        "<style>rect{background:src('https://evil.example/a.png')}</style>",
+    ],
+)
+def test_svg_documents_and_resources_by_other_means(body: str) -> None:
+    assert codes(corpus.svg(body), "a.svg", SVG_POLICY) == ("svg_active_content",)
+
+
+def test_svg_embedded_raster_images_are_fine() -> None:
+    body = '<image href="data:image/png;base64,iVBORw0KGgo="/>'
+    assert codes(corpus.svg(body), "a.svg", SVG_POLICY) == ()

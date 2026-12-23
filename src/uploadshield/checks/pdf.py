@@ -14,6 +14,8 @@ from uploadshield.core.types import MiB
 from uploadshield.core.upload import ContentTooLargeError
 from uploadshield.core.violations import Code, Violation
 
+from ._targets import is_network_share
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -64,6 +66,41 @@ def pdf_names(data: bytes) -> set[str]:
         )
         names.add(decoded.decode("latin-1"))
     return names
+
+
+#: Strings that may name a file on a server, as written: the start of a literal string or
+#: of a hexadecimal one.
+_STRING_START = re.compile(
+    rb"\(((?:[^()\\]|\\.){2,256}+)|<([0-9A-Fa-f\x00\t\n\f\r ]{4,1024}+)", re.DOTALL
+)
+_STRING_ESCAPE = re.compile(rb"\\(?:([0-7]{1,3})|(\r\n|.))", re.DOTALL)
+_SPACE = re.compile(rb"[\x00\t\n\f\r ]+")
+#: How a path on a server starts: slashes, a host and one more slash.  Images and other
+#: streams hold every short sequence of bytes, so two slashes alone would prove nothing.
+_SHARE_PATH = re.compile(r"\s*(?:(?:smb|file):)?[\\/]{2,}+[\w.$@%?-]+[\\/]", re.IGNORECASE)
+_BOMS = {b"\xfe\xff": "utf-16-be", b"\xff\xfe": "utf-16-le"}
+
+
+def _unescape_string(match: re.Match[bytes]) -> bytes:
+    if match.group(1):
+        return bytes([int(match.group(1), 8) & 0xFF])
+    char = match.group(2)
+    return b"" if char in (b"\r\n", b"\r", b"\n") else char
+
+
+def _names_share(data: bytes) -> bool:
+    """Whether a string in ``data`` starts like a file on a network share."""
+    for literal, digits in _STRING_START.findall(data):
+        if literal:
+            value = _STRING_ESCAPE.sub(_unescape_string, literal)
+        else:
+            packed = _SPACE.sub(b"", digits)
+            value = bytes.fromhex((packed + b"0" * (len(packed) % 2)).decode("ascii"))
+        value = value.removeprefix(b"\xef\xbb\xbf")
+        text = value.decode(_BOMS.get(value[:2], "latin-1"), "ignore").lstrip("\ufeff")
+        if _SHARE_PATH.match(text) and is_network_share(text):
+            return True
+    return False
 
 
 class _Uncheckable(Exception):  # noqa: N818 - a verdict, not an error
@@ -441,6 +478,8 @@ class PdfActiveContent(Check):
     file *and* inside compressed (object) streams, where attackers usually hide them.
     Forbidding ``EmbeddedFile`` also refuses file specifications with an ``/EF`` entry:
     that is what embeds a file, the name itself is optional.
+    A link to another document (``GoToR``) is refused if the file names a network share
+    (``block_network_shares``): opening one sends the user's credentials to that server.
     Encrypted PDFs cannot be inspected and are refused unless ``allow_encrypted``.
     """
 
@@ -452,6 +491,7 @@ class PdfActiveContent(Check):
     allow_encrypted: bool = False
     max_bytes: int = 200 * MiB
     max_inflated_bytes: int = 64 * MiB
+    block_network_shares: bool = True
 
     def applies(self, file: InspectedFile) -> bool:
         return file.file_type is not None and file.file_type.mime == "application/pdf"
@@ -468,11 +508,13 @@ class PdfActiveContent(Check):
                 keywords=["Encrypt"],
             )
             return
+        shares = self.block_network_shares and _names_share(data)
         # Without these names no stream can be an object stream: nothing to decode.
         if self.inspect_streams and ("ObjStm" in names or {"N", "First"} <= names):
             try:
                 for decoded in _object_streams(data, self.max_inflated_bytes):
                     names |= pdf_names(decoded)
+                    shares = shares or (self.block_network_shares and _names_share(decoded))
                     embeds = embeds or (
                         "EmbeddedFile" in self.forbidden
                         and bool(_EMBEDDED_FILE_SPEC.search(decoded))
@@ -485,7 +527,12 @@ class PdfActiveContent(Check):
                     detail=str(exc),
                 )
                 return
-        if hits := sorted((names & self.forbidden) | ({"EF"} if embeds else set())):
+        found = names & self.forbidden
+        if embeds:
+            found |= {"EF"}
+        if shares and "GoToR" in names:  # a link to another file, which is on a server
+            found |= {"GoToR"}
+        if hits := sorted(found):
             yield self.violation(
                 Code.PDF_ACTIVE_CONTENT,
                 "The PDF contains active content such as scripts or embedded files.",

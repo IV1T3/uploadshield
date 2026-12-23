@@ -181,6 +181,23 @@ def test_system_check_warns_when_pillow_is_missing(monkeypatch: pytest.MonkeyPat
     assert "uploadshield.W002" in check_ids()
 
 
+def test_system_check_warns_about_formats_pillow_cannot_decode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PIL import Image
+
+    from uploadshield import Policy
+    from uploadshield.checks import ImageIntegrity
+
+    Image.init()
+    monkeypatch.delitem(Image.OPEN, "HEIF", raising=False)
+    photos = Policy(allowed_types={"image/jpeg", "image/heic"})
+    lax = photos.replace(content_checks=(ImageIntegrity(allow_undecodable=True),))
+    assert "uploadshield.W005" not in check_ids()
+    assert "uploadshield.W005" in check_ids(UPLOADSHIELD=config_with(POLICIES={"p": photos}))
+    assert "uploadshield.W005" not in check_ids(UPLOADSHIELD=config_with(POLICIES={"p": lax}))
+
+
 def test_system_check_handler_installation() -> None:
     ours = "uploadshield.django.handlers.ValidatingUploadHandler"
     memory = "django.core.files.uploadhandler.MemoryFileUploadHandler"

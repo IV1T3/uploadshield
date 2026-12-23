@@ -11,13 +11,20 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, TextIO
 
 from uploadshield import presets, web
+from uploadshield.checks.image import undecodable_types
 from uploadshield.core.types import format_size, get_type
 from uploadshield.core.upload import Upload
 from uploadshield.core.violations import cwe_for
 from uploadshield.engine import validate
 
 from ._json import dumps
-from ._render import HumanReporter, JsonReporter, Reporter, missing_dependency
+from ._render import (
+    HumanReporter,
+    JsonReporter,
+    Reporter,
+    effect_of_missing,
+    missing_dependency,
+)
 from ._scan import SetupError, scan_policy, scanner_checks
 from ._style import Style, safe
 from ._verdicts import CODE_INFO, CONDITIONS, Outcome, Summary, Verdict, judge
@@ -94,9 +101,14 @@ def _inspect_all(args: argparse.Namespace, console: Console, policy: Policy, *, 
     for component in (*policy.pipeline, *policy.sanitizers):
         if (extra := missing_dependency(component)) is not None:
             reporter.warn(
-                f"{component.name} does nothing without the {extra} extra: "
+                f"{component.name} {effect_of_missing(component)} without the {extra} extra: "
                 f'uvx --from "uploadshield[{extra}]" uploadshield ..., '
                 f"or uv add 'uploadshield[{extra}]' in your project"
+            )
+        if undecodable := undecodable_types(component, policy.types):
+            reporter.warn(
+                f"{component.name} refuses {', '.join(undecodable)}: "
+                "the installed Pillow cannot decode them"
             )
     declared = getattr(args, "declared_type", None)
     if declared and not policy.match_declared_type:
@@ -312,9 +324,17 @@ def _show_policy(policy: Policy, console: Console) -> None:
             row(
                 "inactive",
                 s.paint(
-                    f"{component.name} does nothing without uploadshield[{extra}] "
+                    f"{component.name} {effect_of_missing(component)} "
+                    f"without uploadshield[{extra}] "
                     f"(uv add 'uploadshield[{extra}]')",
                     "yellow",
+                ),
+            )
+        if undecodable := undecodable_types(component, policy.types):
+            row(
+                "refuses",
+                s.paint(
+                    f"{', '.join(undecodable)}: the installed Pillow cannot decode them", "yellow"
                 ),
             )
 

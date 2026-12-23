@@ -218,9 +218,12 @@ or `method_decorator` on a method. Serializer `ListField`s read `attachments[0]`
 aliases get the policy of `attachments`.
 
 One ordering to know: with `@api_view` and DRF's `SessionAuthentication`, DRF's CSRF
-check reads the body before your function runs. The files are then judged by
-`VIEW_POLICIES`/`DEFAULT_POLICY` while they stream in, and by your decorator's policy
-before the function runs, so both must accept them. To have only the view's policy
+check reads a `multipart/form-data` POST before your function runs. With the upload
+handler installed, its files are then judged by `VIEW_POLICIES`/`DEFAULT_POLICY` while
+they stream in, and by your decorator's policy before the function runs, so both must
+accept them. Any other body (PUT, raw uploads) is still unread at that point and is
+judged by your decorator's policy alone. A permission or authentication class that reads
+`request.data` parses every body early, with the same result. To have only the view's policy
 apply, use a class-based `APIView` with the decorator on the class, or name the view
 in `VIEW_POLICIES`.
 
@@ -535,9 +538,10 @@ Registered under the `security` tag; run them with `uv run python manage.py chec
 | `uploadshield.E002` | Error | A policy's extra checks or sanitizers need a missing optional dependency (e.g. `YaraRules` without `yara-python`, or `ReencodeImage` without Pillow, which makes the built-in `sanitized_images` an error until you install the `images` extra). |
 | `uploadshield.E003` | Error | A policy's YARA rules do not compile. |
 | `uploadshield.W001` | Warning | Other handlers are listed next to `ValidatingUploadHandler` in `FILE_UPLOAD_HANDLERS`; those after it never receive data. Put them in `UPLOAD_HANDLERS`. |
-| `uploadshield.W002` | Warning | A policy accepts images and uses `ImageIntegrity`, but Pillow is not installed, so images are not decoded. |
+| `uploadshield.W002` | Warning | A policy accepts images and uses `ImageIntegrity`, but Pillow is not installed, so every image is refused. |
 | `uploadshield.W003` | Warning | `MAX_UPLOAD_SIZE` is set but has no effect without the handler. |
 | `uploadshield.W004` | Warning | `ValidatingUploadHandler` is not the first entry of `FILE_UPLOAD_HANDLERS`. |
+| `uploadshield.W005` | Warning | A policy allows an image format the installed Pillow cannot decode (HEIC without a plugin), so those images are refused. |
 | `uploadshield.I001` | Info | The handler is not installed: only decorated views, field validators and `ValidatingStorage` are protected. |
 | `uploadshield.I002` | Info | The handler is installed but `handler400` is not `uploadshield.django.views.bad_request`, so refusals get Django's generic 400 page. |
 
@@ -597,4 +601,5 @@ settings, run `uv run uploadshield validate FILE --django --policy NAME`.
 | Files pass that should be refused, and a warning is logged | `MODE = "report"` | switch to `"enforce"` |
 | `ImproperlyConfigured: Unknown upload policy` | a name that is neither built in nor in `POLICIES` | register it in `POLICIES` or use a dotted path |
 | `PermissionError` from `storage.open(..., "wb")` | writing directly would bypass validation | use `storage.save()`, or `path_policies={"generated/": None}` |
-| Images are never decoded or re-encoded, or `manage.py check` reports `E002` for `sanitized_images` | Pillow is missing (`W002`, `E002`) | `uv add "uploadshield[images]"` |
+| Every image is refused with `check_failed`, or `manage.py check` reports `E002` for `sanitized_images` | Pillow is missing (`W002`, `E002`) | `uv add "uploadshield[images]"` |
+| HEIC images (iPhone photos) are refused with `check_failed`, reason `missing_decoder` | Pillow needs a plugin to decode them (`W005`) | `uv add pillow-heif` and [register it](https://github.com/IV1T3/uploadshield/blob/main/docs/checks.md#imageintegrity) in `AppConfig.ready()` |

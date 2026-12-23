@@ -53,7 +53,7 @@ and safe to match in client code and tests. Messages are for people and may chan
 | `signature_match` | `yara` | 400 | dangerous | One of your YARA rules matched. |
 | `scanner_unavailable` | `clamav` | 400 | not verified | An external scanner could not be reached or refused the file. |
 | `sanitization_failed` | `sanitizer` | 400 | not verified | A sanitizer could not process the file, or what it produced failed the checks. |
-| `check_failed` | any check | 400 | not verified | A check could not finish: the file needs more memory than it may use (`details["reason"] == "too_large"`), or the check crashed (`"crashed"`). |
+| `check_failed` | any check | 400 | not verified | A check could not finish: the file needs more memory than it may use (`details["reason"] == "too_large"`), the check needs a library that is not installed (`"missing_dependency"`), Pillow has no decoder for the image format, e.g. HEIC (`"missing_decoder"`), or it crashed (`"crashed"`). |
 
 "Reported by" is the check's `name` (the `check` field of the violation). The
 `details` of every code are listed with its check in [Checks](https://github.com/IV1T3/uploadshield/blob/main/docs/checks.md). The "CLI

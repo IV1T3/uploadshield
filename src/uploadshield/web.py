@@ -15,6 +15,7 @@ import logging
 from collections.abc import Mapping
 from typing import IO, TYPE_CHECKING, Any
 
+from .checks.image import PILLOW_FORMATS, ImageIntegrity, undecodable_types
 from .core.violations import Code
 from .policy import Policy
 
@@ -38,6 +39,7 @@ __all__ = [
     "sha256_of",
     "status_code_for",
     "wants_json",
+    "warn_about_missing_dependencies",
 ]
 
 logger = logging.getLogger("uploadshield")
@@ -74,6 +76,37 @@ TYPE_CODES = frozenset({
     Code.CONTENT_MISMATCH,
     Code.DECLARED_TYPE_MISMATCH,
 })  # fmt: skip
+
+
+def warn_about_missing_dependencies(policies: Iterable[Policy]) -> None:
+    """Log, when an application starts, which policies cannot accept what they allow.
+
+    A check or sanitizer that lacks its library refuses files; finding that out from the
+    first upload is late.
+    """
+    for policy in dict.fromkeys(policies):
+        for component in (*policy.pipeline, *policy.sanitizers):
+            if undecodable := undecodable_types(component, policy.types):
+                logger.warning(
+                    "Upload policy %r allows %s, but the installed Pillow cannot decode them: "
+                    "these images are refused",
+                    policy.name or policy,
+                    ", ".join(undecodable),
+                )
+            missing = component.missing_dependencies()
+            if not missing or (
+                isinstance(component, ImageIntegrity)
+                and not any(policy.allows_mime(mime) for mime in PILLOW_FORMATS)
+            ):
+                continue
+            accepts = isinstance(component, ImageIntegrity) and component.allow_without_pillow
+            logger.warning(
+                "Upload policy %r uses %s, but %s is not installed: %s",
+                policy.name or policy,
+                type(component).__name__,
+                ", ".join(missing),
+                "images are accepted unverified" if accepts else "files it applies to are refused",
+            )
 
 
 class PolicyLookupError(LookupError):

@@ -521,6 +521,10 @@ refuse.
   streams are not decoded: they hold drawing operators and pixels, not objects.
 - Legacy OLE2 Office files (`.doc`/`.xls`): VBA macros are detected, XLM (Excel 4.0)
   macros are not. These formats are not in any preset.
+- `WEBSERVICE` formulas are refused in CSV and TSV files, not in workbooks (`.xlsx`,
+  `.ods`), where spreadsheets ask before they fetch anything.
+- `ValidatingStorage` compares `path_policies` case-sensitively. On a disk that ignores
+  case (macOS, Windows), `Avatars/x` is stored in `avatars/` but gets the default policy.
 - Active PDF and Office content is refused, not disarmed. Use a dedicated CDR product if
   you must accept it.
 - Django's upload handler covers every parser that uses Django's upload handlers.

@@ -14,6 +14,7 @@ from typing import IO, TYPE_CHECKING, Any, Final, cast
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import InMemoryUploadedFile, UploadedFile
 from django.db.models.fields.files import FieldFile
+from django.utils.datastructures import MultiValueDict
 
 from uploadshield import web
 from uploadshield.core.upload import Upload
@@ -48,6 +49,7 @@ __all__ = [
     "get_upload_validation",
     "get_view_spec",
     "message_for",
+    "parsed_by_drf",
     "rejection_response",
     "spec_for_request",
     "validate_file",
@@ -402,7 +404,26 @@ def close_replaced(pairs: list[tuple[UploadedFile, UploadedFile]]) -> None:
             original.close()
 
 
-def validate_request(request: HttpRequest, spec: ViewSpec) -> UploadValidation:
+def parsed_by_drf(wrapper: Any) -> Any:
+    """The files DRF parsed into its ``Request``; ``None`` if it has not parsed the body.
+
+    They need not be in the ``HttpRequest`` underneath: DRF shares them only for bodies
+    declared as form data, not for raw uploads or ``multipart/*``.
+    """
+    files = getattr(wrapper, "_files", None)  # DRF's "Empty" class until it has parsed
+    return files if isinstance(files, dict) else None
+
+
+def _refresh_drf_data(wrapper: Any) -> None:
+    """Rebuild ``request.data``, in which DRF keeps its own references to the files."""
+    data = wrapper._data.copy()
+    data.update(wrapper._files)
+    wrapper._full_data = data
+
+
+def validate_request(
+    request: HttpRequest, spec: ViewSpec, *, wrapper: Any = None
+) -> UploadValidation:
     """Validate every file in ``request.FILES`` after the body has been parsed.
 
     This is the fallback for projects that use ``@validate_uploads`` without
@@ -410,6 +431,9 @@ def validate_request(request: HttpRequest, spec: ViewSpec) -> UploadValidation:
     validated while they streamed in, and this returns that result - unless the body
     was read before URL routing, when the handler could only apply the default policy:
     then the view's own spec is applied to the files now.
+
+    ``wrapper`` is a DRF ``Request`` that parsed the body itself: its files are the ones
+    to judge.
     """
     if getattr(request, DONE_ATTR, False) and getattr(request, SPEC_ATTR, None) == spec:
         return getattr(request, RESULT_ATTR)
@@ -419,13 +443,16 @@ def validate_request(request: HttpRequest, spec: ViewSpec) -> UploadValidation:
     outcomes: list[FileOutcome] = []
     replaced: list[tuple[UploadedFile, UploadedFile]] = []
     if mode != "off":
-        files = request.FILES
+        files: Any = request.FILES if wrapper is None else wrapper._files
+        many = isinstance(files, MultiValueDict)  # DRF's FileUploadParser gives a dict
         for field_name in list(files):
             policy = spec.policy_for(field_name, config)
             if policy is None:
                 continue
             delivered = []
-            for index, uploaded in enumerate(files.getlist(field_name)):
+            for index, uploaded in enumerate(
+                files.getlist(field_name) if many else [files[field_name]]
+            ):
                 result = validate_file(uploaded, policy, field=field_name)
                 if result is None:
                     delivered.append(uploaded)
@@ -434,7 +461,12 @@ def validate_request(request: HttpRequest, spec: ViewSpec) -> UploadValidation:
                 outcomes.append(outcome)
                 delivered.append(accept(outcome, policy, config, inline=inline))
                 replaced.append((uploaded, delivered[-1]))
-            files.setlist(field_name, delivered)
+            if many:
+                files.setlist(field_name, delivered)
+            else:
+                files[field_name] = delivered[0]
+        if wrapper is not None:
+            _refresh_drf_data(wrapper)
     validation = UploadValidation(tuple(outcomes), mode)
     finish(request, validation, spec)
     close_replaced(replaced)

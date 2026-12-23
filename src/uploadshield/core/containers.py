@@ -20,7 +20,10 @@ if TYPE_CHECKING:
     from .upload import InspectedFile
 
 __all__ = [
+    "MAX_DIRECTORY_ENTRIES",
     "ZIP_ERRORS",
+    "OversizedDirectoryError",
+    "open_zip",
     "zip_chunks",
     "zip_entries",
     "zip_head",
@@ -45,12 +48,72 @@ ZIP_ERRORS = (
 _LOCAL_HEADER = 30
 _CHUNK = 1024 * 1024
 
+#: :mod:`zipfile` builds an object of several hundred bytes for every entry of the central
+#: directory before anyone can count them; a directory is not read if it lists more.
+MAX_DIRECTORY_ENTRIES = 100_000
+_ENTRY = b"PK\x01\x02"
+_END = b"PK\x05\x06"
+_END64_LOCATOR = b"PK\x06\x07"
+_END_SIZE = 22
+_MAX_COMMENT = 65_535
+
+
+class OversizedDirectoryError(zipfile.BadZipFile):
+    """The central directory lists more entries than may be read."""
+
+    def __init__(self, entries: int) -> None:
+        super().__init__(f"the central directory lists about {entries} entries")
+        self.entries = entries
+
+
+def count_in(fh: IO[bytes], marker: bytes, start: int, end: int) -> int:
+    """How often ``marker`` occurs in the bytes from ``start`` to ``end``."""
+    fh.seek(start)
+    found, carry, left = 0, b"", end - start
+    while left > 0 and (chunk := fh.read(min(_CHUNK, left))):
+        left -= len(chunk)
+        window = carry + chunk
+        found += window.count(marker)
+        carry = window[-(len(marker) - 1) :]  # too short to hold a marker counted already
+    return found
+
+
+def _directory_entries(fh: IO[bytes]) -> int:
+    """At most how many entries the central directory holds that :mod:`zipfile` reads.
+
+    Found the way ``zipfile`` finds it.  Every entry starts with a signature, so counting
+    those costs no memory; the number the end record states is the uploader's claim.
+    """
+    size = fh.seek(0, 2)
+    base = max(0, size - _END_SIZE - _MAX_COMMENT)
+    fh.seek(base)
+    tail = fh.read()
+    at = len(tail) - _END_SIZE
+    if at < 0 or not (tail.startswith(_END, at) and tail.endswith(b"\x00\x00")):
+        at = tail.rfind(_END)
+    if at < 0 or at + _END_SIZE > len(tail):
+        return 0  # no archive: zipfile says so
+    end = base + at
+    fh.seek(max(0, end - 20))
+    if fh.read(4) == _END64_LOCATOR:
+        return count_in(fh, _ENTRY, 0, end)  # sizes are kept elsewhere: count them all
+    (length,) = struct.unpack_from("<I", tail, at + 12)
+    return count_in(fh, _ENTRY, max(0, end - length), end)
+
+
+def open_zip(fh: IO[bytes], *, max_entries: int = MAX_DIRECTORY_ENTRIES) -> zipfile.ZipFile:
+    """Open a ZIP whose directory lists at most ``max_entries`` entries."""
+    entries = _directory_entries(fh)
+    if entries > max_entries:
+        raise OversizedDirectoryError(entries)
+    return zipfile.ZipFile(fh)
+
 
 class _Archive:
     """An open ZIP over the upload's stream, its members by name and an offset index."""
 
     def __init__(self, stream: IO[bytes]) -> None:
-        self.zip = zipfile.ZipFile(stream)
+        self.zip = open_zip(stream)
         self.entries = self.zip.infolist()
         self.by_name = {e.filename: e for e in self.entries}
         self.offsets = sorted(e.header_offset for e in self.entries)

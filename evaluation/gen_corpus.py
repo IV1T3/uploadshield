@@ -40,6 +40,7 @@ for p in (str(REPO), str(REPO / "src")):
 
 from eval_policies import POLICIES  # noqa: E402
 from tests.support import corpus as c  # noqa: E402
+from uploadshield.checks.image import PILLOW_FORMATS  # noqa: E402
 
 BIDI_RLO = "‮"
 
@@ -308,13 +309,13 @@ def build(out: Path, real_roots: list[Path], max_real_per_ext: int) -> Corpus:
     cleans = clean_samples()
 
     # 1. CLEAN, ALLOWED (expect accept): valid files to policies that allow their type.
-    #    The sanitized_images preset re-encodes through Pillow, so accepting an image
-    #    there needs the images extra: tag it, or a base env records a false positive
-    #    for a fail-closed sanitizer, not a real misclassification.
+    #    Images are decoded with Pillow (and re-encoded by sanitized_images), so
+    #    accepting one needs the images extra: tag it, or a base env records a false
+    #    positive for a check that fails closed, not a real misclassification.
     for true_mime, (content, ext) in cleans.items():
         stem = true_mime.split("/")[-1].replace("+", "_")[:20]
         for policy in policies_allowing(true_mime):
-            req = "images" if policy == "sanitized_images" else None
+            req = "images" if true_mime in PILLOW_FORMATS else None
             cp.add(content, name=clean_name(stem, ext), policy=policy, expected="accept",
                    category="clean", attack_class="clean", template="clean_allowed",
                    requires_extra=req, note=true_mime)

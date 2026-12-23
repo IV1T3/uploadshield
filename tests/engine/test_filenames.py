@@ -84,3 +84,27 @@ def test_reserved_names_are_exported_with_the_other_constants() -> None:
     from uploadshield.checks import WINDOWS_RESERVED_NAMES
 
     assert {"con", "nul", "com1", "lpt9", "conin$"} <= WINDOWS_RESERVED_NAMES
+
+
+@pytest.mark.parametrize("rounds", [1, 2, 3, 4, 5, 8])
+def test_every_round_of_percent_encoding_is_undone(rounds: int) -> None:
+    percent = "%" + "25" * (rounds - 1)
+    assert "filename_dangerous_extension" in codes(b"text", f"a.{percent}70hp.txt")
+    assert "filename_invalid" in codes(b"text", f"{percent}2e{percent}2e{percent}2fx.txt")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        f"a.{chr(0xFF05)}70hp.txt",  # a fullwidth percent sign: "%" once normalised
+        "a.%EF%BC%8570hp.txt",  # the same, percent-encoded
+        f"a.{chr(0xFF05)}EF%BC%8570hp.txt",
+    ],
+)
+def test_encodings_are_undone_in_any_order(name: str) -> None:
+    assert "filename_dangerous_extension" in codes(b"text", name)
+
+
+def test_a_name_without_an_end_to_its_encoding_is_refused() -> None:
+    assert "filename_invalid" in codes(b"text", "a%" + "25" * 60 + "41.txt")
+    assert codes(b"text", "100% of 25%.txt") == ()

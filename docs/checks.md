@@ -50,7 +50,7 @@ each violation it reports.
 | `PdfActiveContent` | `pdf` | PDF | `pdf_active_content` |
 | `SvgActiveContent` | `svg` | SVG | `svg_active_content` |
 | `EmbeddedContent` | `embedded` | images, audio, video; text | `embedded_code`, `polyglot` |
-| `ImageIntegrity` | `image` | images Pillow can decode | `image_corrupt`, `image_too_large` |
+| `ImageIntegrity` | `image` | images | `image_corrupt`, `image_too_large` |
 | `ClamAV` | `clamav` | every file | `malware_detected`, `scanner_unavailable` |
 | `YaraRules` | `yara` | every file | `signature_match` |
 | `MagikaCheck` | `magika` | files with a known type | `content_mismatch` |
@@ -81,9 +81,10 @@ Refuses empty files and files larger than the limit. Built from the policy's
 ## FilenameCheck
 
 Judges the client's filename. Every rule is applied to the name as sent and to the
-forms later layers may read: up to three rounds of percent-decoding (`shell%2ephp.png`,
-`shell.php%00.png`, double encoding) and Unicode NFKC normalization (fullwidth
-`ｐｈｐ`, superscript `COM¹`). A violation found only in such a form has a `read_as`
+forms later layers may read: percent-decoding (`shell%2ephp.png`, `shell.php%00.png`,
+double encoding) and Unicode NFKC normalization (fullwidth `ｐｈｐ`, superscript `COM¹`),
+repeated in any order until nothing changes. A name with more than 16 readings is
+refused (`filename_invalid`). A violation found only in such a form has a `read_as`
 detail with that form.
 
 Set it on a policy with `Policy(filename=FilenameCheck(...))`. It also judges names that
@@ -164,7 +165,19 @@ measured while they decompress), walks archives inside archives (`site.zip` insi
 `backup.tar.gz`), and refuses unsafe paths, links, and members with a dangerous
 extension or a server configuration name. Tar members hidden after an end-of-archive
 marker are judged too, because `tar --ignore-zeros` extracts them, and a damaged tar
-header is refused rather than skipped. 7-Zip and RAR archives are not opened
+header is refused rather than skipped. The headers of one tar member may take 1 MiB, and
+those of the whole walk 4 KiB for each member of `max_entries` (at least 8 MiB): they
+are held in memory, at many times their size. For the same reason a ZIP directory is
+counted before it is read.
+
+A ZIP describes its members twice, in its central directory and in a header in front of
+each. Extractors that read it as a stream (`bsdtar` from a pipe, Java's
+`ZipInputStream`) only see the headers, so both must agree: a member the directory does
+not list, a header that contradicts it, or overlapping members are refused, with
+`verify_sizes=False` too. Unicode Path fields, under whose name some extractors write a
+member, are judged like its name.
+
+7-Zip and RAR archives are not opened
 ([`UNINSPECTED_ARCHIVES`](#constants)).
 
 | Option | Type | Default | Description |
@@ -175,14 +188,14 @@ header is refused rather than skipped. 7-Zip and RAR archives are not opened
 | `ratio_threshold_bytes` | `int` | `10 MiB` | ...enforced only once a level declares (ZIP) or decompresses (gzip, bzip2, xz) more than this many bytes. |
 | `allow_encrypted` | `bool` | `False` | Allow encrypted ZIP members (they cannot be inspected). |
 | `verify_sizes` | `bool` | `True` | Inflate every ZIP member to measure its real size and CRC. `False` trusts the ZIP headers. Tar archives keep their headers in the stream, so they are always read through. |
-| `check_member_names` | `bool` | `True` | Refuse members whose name has an extension in `DANGEROUS_EXTENSIONS` (in any segment: `x.php.png`) or is in `DANGEROUS_NAMES` (`.htaccess`). The policy's own `FilenameCheck` is not applied to members. |
+| `check_member_names` | `bool` | `True` | Refuse members whose name has an extension in `DANGEROUS_EXTENSIONS` (in any segment: `x.php.png`) or is in `DANGEROUS_NAMES` (`.htaccess`), also when percent-encoded or in fullwidth letters, or that Windows acts on once extracted (`.library-ms`, `.theme`, `.rdp`, `.msix`, ...). The policy's own `FilenameCheck` is not applied to members. |
 | `max_depth` | `int` | `3` | Levels of nested archives to open. |
 | `max_nested_bytes` | `int` | `64 MiB` | Nested archives larger than this are refused as too large to inspect. A tar inside its gzip, bzip2 or xz stream is one archive, not a nested one. |
 
 | Code | When | Details |
 |---|---|---|
-| `archive_corrupt` | the archive cannot be read consistently: a damaged ZIP, tar header or compressed stream, a truncated archive, a tar header hidden behind other data in a compressed stream, or a ZIP member whose local header names a different file than the central directory | `member` (when one member is at fault); `tar_header_at` (the offset of a hidden tar header) |
-| `archive_bomb` | too many members, too large, too high a ratio, overlapping entries, a member inflating beyond its header, a compressed stream decompressing beyond the budget or ratio, nesting too deep or too large | `entries`, `uncompressed`, `ratio`, `overlapping`, `archive`; or `member`, `declared`, `measured_at_least`; or `archive`, `measured_at_least`; or `member` |
+| `archive_corrupt` | the archive cannot be read consistently: a damaged ZIP, tar header or compressed stream, a truncated archive, a tar header hidden behind other data in a compressed stream, or a ZIP whose local headers and central directory disagree | `member` (when one member is at fault); `reason`: `"header mismatch"` or `"unlisted data"`; `tar_header_at` (the offset of a hidden tar header) |
+| `archive_bomb` | too many members, too large, too high a ratio, overlapping entries, a member inflating beyond its header, a compressed stream decompressing beyond the budget or ratio, nesting too deep or too large, tar headers too large | `reason`: `"headers"` for tar headers; `entries`, `uncompressed`, `ratio`, `overlapping`, `archive`; or `member`, `declared`, `measured_at_least`; or `archive`, `measured_at_least`; or `member` |
 | `archive_unsafe_path` | absolute paths, drive letters, `..`, NUL bytes, symbolic links; in tar archives also hard links, device files and FIFOs | `paths` (up to 10) |
 | `archive_dangerous_member` | members with a dangerous extension or a server configuration name | `members` (up to 10; nested ones as `outer.zip/inner.zip/x`) |
 | `archive_encrypted` | an encrypted ZIP member | none |
@@ -198,9 +211,20 @@ uninspected.
 Refuses Office documents that run code or load remote content: VBA macros, ActiveX
 controls, ODF Basic and scripts, DDE fields in any part of a Word document (body,
 headers, footers, footnotes, comments), Excel DDE links and formulas, DDE cells in CSV
-files (`=cmd|' /C calc'!A0`), CSV formulas that fetch or send data
+and TSV files (`=cmd|' /C calc'!A0`), CSV formulas that fetch or send data
 (`=HYPERLINK(...)`, `=WEBSERVICE(...)`), VBA in legacy OLE2 files (`.doc`, `.xls`,
 `.ppt`), and remote templates and objects.
+
+In OpenDocument files it refuses event listeners and links that run a macro, a script or
+an office command, DDE links and formulas, and objects, sections, tables, frames and
+templates loaded from a server. An encrypted OpenDocument file cannot be checked and is
+refused.
+
+An image or other content on a **network share** (`\\server\share`, `file://server/...`,
+`smb:`) is refused in both formats: opening the document would make Windows send the
+user's credentials to that server. Hyperlinks to a share, which open when clicked, and
+links between workbooks, which ask first, are accepted. So are images from `http(s)`
+addresses: they reveal that the document was opened, but no credentials.
 
 The parts of a document are read with an XML parser, whatever they are called: which
 part is the main document, a header or a sheet is decided by the document's
@@ -215,7 +239,8 @@ document uncheckable, which is a refusal.
 
 Parsing is bounded, so that a small upload cannot keep the parser busy or make it use
 gigabytes of memory. A part is only parsed when a search of its bytes finds something
-that could matter (a field, a DDE link, or a `|`); relationship parts always are. What
+that could matter (a field, a DDE link, or a `|`; in OpenDocument a link, a listener or
+a DDE formula); relationship parts always are. What
 is parsed must stay within these limits, or the document is uncheckable: elements
 nested at most 1,000 deep, no single tag, comment or processing instruction larger
 than 1 MiB, and at most 5 million elements in all parsed parts together.
@@ -226,18 +251,19 @@ locales, or what a `sep=` line names), a formula in an unquoted cell may run on 
 `,` and `;`. UTF-16 files are read too.
 
 Applies to Word, Excel and PowerPoint (OOXML and macro-enabled), OpenDocument text,
-spreadsheet and presentation, OLE2 compound documents and `text/csv`.
+spreadsheet and presentation, OLE2 compound documents, `text/csv` and
+`text/tab-separated-values`.
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `block_external_references` | `bool` | `True` | Refuse relationships that load external content (attached templates, OLE objects, frames, sub-documents). Hyperlinks are fine. |
+| `block_external_references` | `bool` | `True` | Refuse relationships that load external content (attached templates, OLE objects, frames, sub-documents, imported HTML), their OpenDocument counterparts, and content on a network share. Hyperlinks are fine. |
 | `max_part_bytes` | `int` | `16 MiB` | Largest relationship part read; larger ones make the file `check_failed` (too large). All other parts are read as a stream, at any size. |
-| `block_data_formulas` | `bool` | `True` | In CSV files, refuse formulas that call a function which fetches or sends data: `HYPERLINK`, `WEBSERVICE`, `FILTERXML`, `RTD`, `DDE`, `IMPORTXML`, `IMPORTDATA`, `IMPORTHTML`, `IMPORTFEED`, `IMPORTRANGE`. After `=` the call may be anywhere in the formula; after `+`, `-` or `@`, which also start numbers and ordinary text, only directly before its bracket. |
+| `block_data_formulas` | `bool` | `True` | In CSV and TSV files, refuse formulas that call a function which fetches or sends data: `HYPERLINK`, `WEBSERVICE`, `FILTERXML`, `RTD`, `DDE`, `IMPORTXML`, `IMPORTDATA`, `IMPORTHTML`, `IMPORTFEED`, `IMPORTRANGE`. After `=` the call may be anywhere in the formula; after `+`, `-` or `@`, which also start numbers and ordinary text, only directly before its bracket. |
 
 | Code | When | Details |
 |---|---|---|
 | `office_macros` | macros, ActiveX, ODF scripts; DDE fields, links or formulas; a CSV DDE cell or data formula; a part that cannot be checked; a VBA project in OLE2 | `parts` (up to 10), when known; `reason`: `"data_formula"` for a CSV data formula, `"uncheckable"` for parts that cannot be checked |
-| `office_external_reference` | a remote template or object | `targets` (up to 10) |
+| `office_external_reference` | a remote template or object, or content on a network share | `targets` (up to 10) |
 
 XLM (Excel 4.0) macros in legacy `.xls` files are not detected.
 
@@ -288,6 +314,10 @@ the names `/EmbeddedFile` and `/EmbeddedFiles` are optional in a PDF (reported a
 keyword `EF`). This follows `forbidden`: remove `EmbeddedFile` from it to allow
 attachments.
 
+A link to another document (`/GoToR`, which LaTeX writes for cross-document references)
+is refused when the PDF names a file on a network share (`\\server\share`): opening it
+sends the user's credentials to that server. It is reported as the keyword `GoToR`.
+
 `/OpenAction` and `/AA` are deliberately not refused: LaTeX and office suites use them
 for harmless view settings, and the scripts they would trigger are caught as
 `/JavaScript` and `/JS`.
@@ -297,6 +327,7 @@ for harmless view settings, and the scripts they would trigger are caught as
 | `forbidden` | `frozenset[str]` | `DEFAULT_PDF_KEYWORDS` | Name objects to refuse, without the slash. |
 | `inspect_streams` | `bool` | `True` | Decode object streams and check the names inside them. |
 | `allow_encrypted` | `bool` | `False` | Allow encrypted PDFs (they cannot be inspected). |
+| `block_network_shares` | `bool` | `True` | Refuse links to documents on a network share. |
 | `max_bytes` | `int` | `200 MiB` | Largest PDF read into memory; larger ones are `check_failed` (too large). |
 | `max_inflated_bytes` | `int` | `64 MiB` | Total decoded size of all object streams; beyond it, `check_failed` (too large). |
 
@@ -308,11 +339,11 @@ for harmless view settings, and the scripts they would trigger are caught as
 
 Refuses SVG images that can run script or load external resources: `<script>`
 elements, the `<handler>` element, event-handler attributes (`onload=`, also after
-attribute values containing `>`), `javascript:` and `data:text/html` URIs (also
-entity-encoded or split by tabs and newlines), `foreignObject`, embedded documents
+attribute values containing `>`), `javascript:` URIs and `data:` URIs that hold HTML,
+XML or another SVG (also entity-encoded or split by tabs and newlines), `foreignObject`, embedded documents
 (`iframe`, `embed`, `object`), entity declarations, XSLT stylesheets, external
 references (`href=`/`url(...)` with any scheme other than `data:`, a `#fragment` or a
-relative path, and CSS `@import`), CSS `expression(...)`, and animations that set `href`
+relative path, and CSS `@import`, `image-set()` and `src()`), CSS `expression(...)`, and animations that set `href`
 or an `on...` handler. The image is scanned both as-is and with CSS comments and
 backslash escapes decoded, so neither `/* ... */` nor `expr/**/ession(` nor `@im\port`
 hides anything. Element names are matched under any namespace prefix (`svg:script`,
@@ -351,6 +382,11 @@ Refuses files that smuggle server-side code or a second file format.
   the short tag `<?` when a statement follows it. Text that only mentions the tags
   ("the `<?=` tag") passes; text that shows code right after one is refused.
 
+- **In PDFs** (`scan_pdf`) it refuses PHP tags, PHAR stubs and an appended ZIP archive:
+  an `include` or `phar://` runs those from a `.pdf` too.
+- **In e-books** (`scan_epub`) it reads the pages of an EPUB and refuses `<script>`
+  elements, event-handler attributes and `javascript:` URIs, which e-book readers run.
+
 The short tag `<?` needs PHP's `short_open_tag` setting and is recognised by what
 follows it, not by a PHP parser: a statement that starts like prose (a constant, then
 an operator) is not found. Re-encode images (`ReencodeImage`) and never `include`
@@ -361,10 +397,13 @@ uploaded files.
 | `categories` | `frozenset[str]` | `{"image", "audio", "video"}` | Media categories scanned for code and polyglots. |
 | `scan_text` | `bool` | `True` | Also scan text types (for PHP tags only). |
 | `max_scan_bytes` | `int` | `1 GiB` | Files larger than this are `check_failed` (too large) rather than scanned in part. |
+| `scan_pdf` | `bool` | `True` | Also scan PDFs for PHP and an appended ZIP archive. |
+| `scan_epub` | `bool` | `True` | Also scan the pages of EPUB files for scripts. |
+| `max_page_bytes` | `int` | `64 MiB` | Total size of the pages read from one EPUB; beyond it, `check_failed` (too large). |
 
 | Code | When | Details |
 |---|---|---|
-| `embedded_code` | a code marker was found | `marker` (the text found, e.g. `<?php`) |
+| `embedded_code` | a code marker was found | `marker` (the text found, e.g. `<?php`; for an EPUB what was found, e.g. `script element`, with the page as `member`) |
 | `polyglot` | the file is also a ZIP or PDF | none |
 
 ## ImageIntegrity
@@ -373,21 +412,36 @@ Decodes images completely with Pillow, using only the format detected from the
 content, and refuses corrupt images and decompression bombs. It checks the dimensions
 from the header before decoding.
 
-Applies to JPEG, PNG, GIF, WebP, BMP, TIFF, ICO, AVIF and HEIC when Pillow (and, for
-AVIF/HEIC, its plugin) can decode them. **Without Pillow the check does nothing**:
-install the `images` extra (`uv add "uploadshield[images]"`). Django's system check
-`uploadshield.W002` and `uploadshield policies NAME` warn about this.
+Applies to JPEG, PNG, GIF, WebP, BMP, TIFF, ICO, AVIF and HEIC. **Without Pillow every
+such image is refused**, because none can be verified: install the `images` extra
+(`uv add "uploadshield[images]"`), or set `allow_without_pillow=True` to accept images
+undecoded. Django's system check `uploadshield.W002`, a log warning when a Flask or
+FastAPI application starts, and `uploadshield policies NAME` point this out.
+
+HEIC and AVIF also need a decoder: HEIC a Pillow plugin, AVIF a Pillow built with
+AVIF support. **Without the decoder these images are refused too.** No
+preset allows either format; this concerns policies that list them or allow `image/*`.
+To accept iPhone photos, install the plugin (`uv add pillow-heif`) and call
+`pillow_heif.register_heif_opener()` when your application starts, in Django in
+`AppConfig.ready()`.
+
+`allow_undecodable=True` accepts such images undecoded instead: only their first bytes
+then show that they are images. Django's `uploadshield.W005`, the log warning at startup
+in Flask and FastAPI, and `uploadshield policies NAME` list the formats concerned.
 
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `max_pixels` | `int` | `50_000_000` | Pixels per frame. |
 | `max_frames` | `int` | `1_000` | Frames of an animation. |
 | `max_total_pixels` | `int` | `100_000_000` | Pixels across all frames (a small animated GIF can need gigabytes to decode). |
+| `allow_without_pillow` | `bool` | `False` | Accept images undecoded when Pillow is not installed. |
+| `allow_undecodable` | `bool` | `False` | Accept images undecoded whose format the installed Pillow has no decoder for (HEIC without a plugin). |
 
 | Code | Details |
 |---|---|
 | `image_too_large` | `width`, `height`, `frames`, `max_pixels`; or `error` (Pillow's bomb warning) |
 | `image_corrupt` | `error` |
+| `check_failed` | `reason`: `"missing_dependency"` when Pillow is not installed, `"missing_decoder"` when it cannot decode the format |
 
 ## ClamAV
 
