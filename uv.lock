@@ -1344,7 +1344,7 @@ wheels = [
 
 [[package]]
 name = "uploadshield"
-version = "2.6.1"
+version = "2.6.2"
 source = { editable = "." }
 
 [package.optional-dependencies]
