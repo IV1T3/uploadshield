@@ -68,16 +68,23 @@ def pdf_names(data: bytes) -> set[str]:
     return names
 
 
-#: Strings that may name a file on a server, as written: the start of a literal string or
-#: of a hexadecimal one.
-_STRING_START = re.compile(
-    rb"\(((?:[^()\\]|\\.){2,256}+)|<([0-9A-Fa-f\x00\t\n\f\r ]{4,1024}+)", re.DOTALL
+#: Strings that may name a file on a server, as written: the start of a literal string and
+#: of a hexadecimal one.  They are searched for one after the other, as a bracket in a
+#: comment would otherwise hide a string behind it.  What a reader drops (white-space, line
+#: ends after a backslash) does not count towards the length, which has room for a host
+#: name of 255 characters written as octal escapes.
+_LITERAL_START = re.compile(
+    rb"\((?:[\x00\t\n\f\r ]|\\[\r\n])*+"
+    rb"((?:(?:\\(?:\r\n?|\n))*+(?:[^()\\]|\\[^\r\n])){2,1200}+)"
 )
+_HEX_START = re.compile(rb"<((?:[\x00\t\n\f\r ]*+[0-9A-Fa-f]){4,2400}+)")
 _STRING_ESCAPE = re.compile(rb"\\(?:([0-7]{1,3})|(\r\n|.))", re.DOTALL)
 _SPACE = re.compile(rb"[\x00\t\n\f\r ]+")
 #: How a path on a server starts: slashes, a host and one more slash.  Images and other
 #: streams hold every short sequence of bytes, so two slashes alone would prove nothing.
-_SHARE_PATH = re.compile(r"\s*(?:(?:smb|file):)?[\\/]{2,}+[\w.$@%?-]+[\\/]", re.IGNORECASE)
+_SHARE_PATH = re.compile(
+    r"\s*(?:(?:smb|file):)?(?:[\\/]{2,}+[\w.$@%?-]+|[\\/]\?\?)[\\/]", re.IGNORECASE
+)
 _BOMS = {b"\xfe\xff": "utf-16-be", b"\xff\xfe": "utf-16-le"}
 
 
@@ -90,17 +97,20 @@ def _unescape_string(match: re.Match[bytes]) -> bytes:
 
 def _names_share(data: bytes) -> bool:
     """Whether a string in ``data`` starts like a file on a network share."""
-    for literal, digits in _STRING_START.findall(data):
-        if literal:
-            value = _STRING_ESCAPE.sub(_unescape_string, literal)
-        else:
-            packed = _SPACE.sub(b"", digits)
-            value = bytes.fromhex((packed + b"0" * (len(packed) % 2)).decode("ascii"))
-        value = value.removeprefix(b"\xef\xbb\xbf")
-        text = value.decode(_BOMS.get(value[:2], "latin-1"), "ignore").lstrip("\ufeff")
-        if _SHARE_PATH.match(text) and is_network_share(text):
+    for match in _LITERAL_START.finditer(data):
+        if _is_share(_STRING_ESCAPE.sub(_unescape_string, match.group(1))):
+            return True
+    for match in _HEX_START.finditer(data):
+        packed = _SPACE.sub(b"", match.group(1))
+        if _is_share(bytes.fromhex((packed + b"0" * (len(packed) % 2)).decode("ascii"))):
             return True
     return False
+
+
+def _is_share(value: bytes) -> bool:
+    value = value.removeprefix(b"\xef\xbb\xbf")
+    text = value.decode(_BOMS.get(value[:2], "latin-1"), "ignore").lstrip("\ufeff")
+    return _SHARE_PATH.match(text) is not None and is_network_share(text)
 
 
 class _Uncheckable(Exception):  # noqa: N818 - a verdict, not an error

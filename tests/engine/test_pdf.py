@@ -492,6 +492,9 @@ SHARES = [
     b"(file://evil.example/share/x.pdf)",
     b"<5C5C 6576696C 5C 73>",
     b"<FEFF005C005C006500760069006C005C0073>",
+    rb"(\\\\?\\GLOBALROOT\\Device\\Mup\\evil.example\\s\\x.pdf)",
+    rb"(\\??\\UNC\\evil.example\\s\\x.pdf)",
+    b"(file:////?/UNC/evil.example/s/x.pdf)",
 ]
 
 
@@ -505,6 +508,25 @@ def goto(file: bytes, *, where: str = "object") -> bytes:
         + packed
         + b"\nendstream"
     )
+
+
+HEX_SHARE = b"<" + rb"\\evil.example\s\x.pdf".hex().encode() + b">"
+
+
+@pytest.mark.parametrize(
+    "file",
+    [
+        b"%(a comment\n" + HEX_SHARE,
+        b"<" + b" " * 3000 + HEX_SHARE[1:],
+        b"(" + b"\\\n" * 300 + b"//evil.example/s/x.pdf)",
+        b"(//" + b"\\\r\n" * 300 + b"evil.example/s/x.pdf)",
+        b"(" + b" " * 3000 + b"//evil.example/s/x.pdf)",
+        b"(" + b"".join(b"\\%03o" % c for c in b"file://" + b"a." * 125 + b"ab/s/x") + b")",
+    ],
+    ids=["comment", "blanks in hex", "line ends", "line ends inside", "blanks", "long host"],
+)
+def test_pdf_links_to_a_network_share_written_to_be_missed(file: bytes) -> None:
+    assert codes(goto(file), "a.pdf") == ("pdf_active_content",)
 
 
 @pytest.mark.parametrize("where", ["object", "object stream"])

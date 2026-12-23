@@ -820,6 +820,46 @@ def test_opendocument_parts_are_skipped_only_when_harmless(monkeypatch: pytest.M
     assert not all(parsed)
 
 
+#: Other spellings of a path on a server; Windows device paths are resolved by the kernel.
+DEVICE_PATHS_TO_A_SHARE = [
+    r"\\?\\UNC\evil.example\s\x.png",
+    r"\\?\GLOBALROOT\Device\Mup\evil.example\s\x.png",
+    r"\\.\GLOBALROOT\??\UNC\evil.example\s\x.png",
+    r"\\?\GLOBAL\UNC\evil.example\s\x.png",
+    r"\\.\Mup\evil.example\s\x.png",
+    r"\\.\C:\..\UNC\evil.example\s\x.png",
+    r"\??\UNC\evil.example\s\x.png",
+    "file:////?/UNC/evil.example/s/x.png",
+    "file:////./GLOBALROOT/Device/Mup/evil.example/s/x.png",
+    "file:///??/UNC/evil.example/s/x.png",
+    "file://localhost//evil.example/s/x.png",
+    "file://c:evil.example/s/x.png",
+]
+
+
+@pytest.mark.parametrize("target", DEVICE_PATHS_TO_A_SHARE)
+def test_device_paths_to_a_network_share(target: str) -> None:
+    assert codes(relationship("image", target), "a.docx") == ("office_external_reference",)
+    image = f'<draw:image xlink:href="{target}"/>'
+    assert codes(odt_with(image), "a.odt") == ("office_external_reference",)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        r"\\?\C:\media\x.png",
+        r"\\.\C:\media\x.png",
+        r"\??\C:\media\x.png",
+        "file:////?/C:/media/x.png",
+        "file://localhost/C:/media/x.png",
+        "file://C:/media/x.png",
+        "file:///C|/media/x.png",
+    ],
+)
+def test_paths_on_a_local_drive(target: str) -> None:
+    assert codes(relationship("image", target), "a.docx") == ()
+
+
 def relationship(kind: str, target: str) -> bytes:
     base = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
     rels = (

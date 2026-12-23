@@ -24,20 +24,34 @@ def is_network_share(target: str) -> bool:
     credentials.  Such a path is written ``\\\\host\\share``, ``//host/share``,
     ``file://host/share``, ``file:////host/share``, ``\\\\?\\UNC\\host`` or ``smb:``.
     ``file:///C:/x`` is a local file.
+
+    Windows device paths (``\\\\?\\``, ``\\\\.\\``, ``\\??\\``) reach a server in many ways, e.g.
+    ``GLOBALROOT\\Device\\Mup``: they are local only if they plainly name a drive.
     """
     path = _normalize(target)
     if path.startswith("smb:"):
         return True
     is_url = path.startswith("file:")
-    match = _SLASHES.match(path.removeprefix("file:"))
+    path = path.removeprefix("file:")
+    match = _SLASHES.match(path)
     if match is None:  # pragma: no cover - the pattern matches anything
         return False
     slashes, host = len(match.group(1)), match.group(2)
+    rest = path[match.end() :]
+    if slashes and host == "??":
+        return not _names_drive(rest)
     if slashes < 2 or not host or (is_url and slashes == 3):
         return False
-    if host in ("?", "."):  # a Windows device path: \\?\UNC\host\share or \\?\C:\x
-        return path[match.end() :].startswith("/unc/")
-    return host != "localhost" and not _DRIVE.match(host)
+    if host in ("?", "."):
+        return not _names_drive(rest)
+    if host == "localhost":
+        return rest.startswith(("//", "/??/"))  # file://localhost//host/share
+    return _DRIVE.fullmatch(host) is None
+
+
+def _names_drive(path: str) -> bool:
+    parts = [part for part in path.split("/") if part]
+    return bool(parts) and _DRIVE.fullmatch(parts[0]) is not None and ".." not in parts
 
 
 def is_absolute(target: str) -> bool:

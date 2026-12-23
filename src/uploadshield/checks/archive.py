@@ -16,7 +16,7 @@ import zlib
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-from typing import IO, TYPE_CHECKING, ClassVar, NoReturn, Self, cast
+from typing import IO, TYPE_CHECKING, Any, ClassVar, NoReturn, Self, cast
 
 from uploadshield.core.check import Check
 from uploadshield.core.containers import (
@@ -58,6 +58,8 @@ _FORMATS = {
 _STREAM_ERRORS = (*ZIP_ERRORS, tarfile.TarError, lzma.LZMAError)
 _END_RECORD = b"PK\x05\x06"
 _DESCRIPTOR = b"PK\x07\x08"
+#: Compression methods whose data says itself where it ends.
+_DELIMITED = frozenset({zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2})
 _ZIP64_EXTRA = 0x0001
 _UNICODE_PATH_EXTRA = 0x7075
 #: What tarfile may read for one member before it returns it: its header with the
@@ -584,10 +586,16 @@ class _Walk:
                 Code.ARCHIVE_ENCRYPTED,
                 "Encrypted archives cannot be checked and are not allowed.",
             )
-        elif check.verify_sizes:  # the contents of encrypted members cannot be measured
+        else:
             for info in entries:
-                if not (info.is_dir() or info.flag_bits & 0x1):
+                # The contents of encrypted members cannot be measured.
+                measured = check.verify_sizes and not info.flag_bits & 0x1
+                if measured and (info.compress_size or not info.is_dir()):
                     self.member(zf, fh, info, depth=depth, prefix=prefix)
+                if not (measured and info.compress_type in _DELIMITED) and self.hides_member(
+                    zf, fh, info
+                ):
+                    layout.problem = layout.problem or ("unlisted data", info.filename)
         # Last, as a member that lies about its size was named more precisely above.
         if layout.problem is not None:
             reason, culprit = layout.problem
@@ -630,6 +638,24 @@ class _Walk:
             return
         if kind := _archive_kind(data):  # always set: only archives are kept
             self.nested(data, kind, depth=depth + 1, prefix=f"{name}/", member=name)
+
+    def hides_member(self, zf: zipfile.ZipFile, fh: IO[bytes], info: zipfile.ZipInfo) -> bool:
+        """Whether compressed data that was not measured may end early, before a header
+        that a stream reader would take for the next member's (see ``_require_end``)."""
+        start = _data_offset(fh, info)
+        if info.compress_type == zipfile.ZIP_STORED or start is None:
+            return False  # judged by _Layout
+        if not count_in(fh, _LOCAL_HEADER, start, start + info.compress_size + 3):
+            return False
+        if info.flag_bits & 0x1 or info.compress_type not in _DELIMITED:
+            return True
+        # Compressed data holds these four bytes by chance every 4 GB: look where it ends.
+        limit = self.remaining() + 1
+        measured = _inflate(zf, fh, info, limit=limit, keep=False)
+        if measured is None or measured[0] >= limit:
+            return True
+        self.inflated += measured[0]
+        return False
 
     def remaining(self) -> int:
         return self.check.max_uncompressed_bytes - self.inflated
@@ -705,8 +731,9 @@ class _Layout:
             for source in (info.extra, extra)
             if (path := _unicode_path(_extra_fields(source))) is not None
         }
+        fields = _extra_fields(extra)
         if 0xFFFFFFFF in (packed, unpacked):  # ZIP64: the sizes are in an extra field
-            sizes = _extra_fields(extra).get(_ZIP64_EXTRA, b"")
+            sizes = fields.get(_ZIP64_EXTRA, b"")
             values = list(struct.unpack_from(f"<{len(sizes) // 8}Q", sizes))
             unpacked = values.pop(0) if unpacked == 0xFFFFFFFF and values else unpacked
             packed = values.pop(0) if packed == 0xFFFFFFFF and values else packed
@@ -720,13 +747,36 @@ class _Layout:
         # The sizes follow the data, in a descriptor; here they are zero (or right).
         if any(given not in (0, known) for given, known in zip(stated, listed, strict=True)):
             return None
-        if method == zipfile.ZIP_STORED and packed == 0 and info.compress_size:
-            # Nothing tells a stream reader where stored data ends but the descriptor's
-            # signature: data that contains one ends early, and may go on with a member.
-            start = info.header_offset + length
-            if count_in(fh, _DESCRIPTOR, start, start + info.compress_size):
-                return None
+        start = info.header_offset + length
+        end = start + info.compress_size
+        # Deflated data says itself where it ends.  With any other, a stream reader looks
+        # for the descriptor's signature: data that contains one ends early for it, and may
+        # go on with a member.
+        signed = method != zipfile.ZIP_DEFLATED
+        if signed and count_in(fh, _DESCRIPTOR, start, end):
+            return None
+        if not self._descriptor_at(end, listed, signed=signed, wide=_ZIP64_EXTRA in fields):
+            return None
         return length
+
+    def _descriptor_at(
+        self, position: int, listed: tuple[int, int, int], *, signed: bool, wide: bool
+    ) -> bool:
+        """Whether the descriptor (CRC and sizes, after a signature that may be missing)
+        stands where a stream reader needs it.  Without it, or if it is shorter than the
+        reader takes it to be, the reader loses its place and searches for the next header
+        - inside the data of the members that follow."""
+        self._fh.seek(position)
+        record = self._fh.read(24)
+        if record.startswith(_DESCRIPTOR):
+            record = record[4:]
+        elif signed:
+            return False
+        layouts = ("<IQQ",) if wide else ("<III", "<IQQ")
+        return any(
+            len(record) >= struct.calcsize(layout) and struct.unpack_from(layout, record) == listed
+            for layout in layouts
+        )
 
 
 def _extra_fields(extra: bytes) -> dict[int, bytes]:
@@ -780,6 +830,14 @@ def _compressed(fh: IO[bytes], start: int, length: int) -> Iterator[bytes]:
         yield chunk
 
 
+def _require_end(stream: Any, rest: Iterator[bytes]) -> None:
+    """The compressed data must end where the directory says.  A reader that takes the
+    file as a stream goes on where the data itself ends, and finds a member there that
+    the directory does not list."""
+    if not stream.eof or stream.unused_data or next(rest, None) is not None:
+        raise zipfile.BadZipFile("the compressed data does not end where it should")
+
+
 def _output(
     zf: zipfile.ZipFile, fh: IO[bytes], info: zipfile.ZipInfo, start: int
 ) -> Iterator[bytes]:
@@ -794,12 +852,14 @@ def _output(
             while inflate.unconsumed_tail:
                 yield inflate.decompress(inflate.unconsumed_tail, _INFLATE_CHUNK)
         yield inflate.flush()
+        _require_end(inflate, chunks)
     elif info.compress_type == zipfile.ZIP_BZIP2:
         unbzip = bz2.BZ2Decompressor()
         for chunk in chunks:
             yield unbzip.decompress(chunk, _INFLATE_CHUNK)
             while not unbzip.eof and not unbzip.needs_input:
                 yield unbzip.decompress(b"", _INFLATE_CHUNK)
+        _require_end(unbzip, chunks)
     else:  # LZMA and others: zipfile reads at most the declared size (CRC-checked)
         with zf.open(info) as stream:
             while piece := stream.read(_INFLATE_CHUNK):

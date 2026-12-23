@@ -249,6 +249,7 @@ def page(body: str) -> bytes:
         '<script src="x.js"/>',
         '<p onclick="alert(1)">x</p>',
         '<a href="javascript:alert(1)">x</a>',
+        '<iframe srcdoc="&lt;script&gt;alert(1)&lt;/script&gt;"/>',
     ],
 )
 def test_epub_pages_with_scripts(name: str, body: str) -> None:
@@ -265,7 +266,9 @@ def test_epub_pages_in_utf_16_and_ordinary_ones() -> None:
     assert codes(corpus.epub(extra={"a.xhtml": hidden}), "a.epub", EPUB_POLICY) == (
         "embedded_code",
     )
-    text = page('<h1>On scripts</h1><p>javascript, onclick=, <a href="c2.xhtml">next</a></p>')
+    text = page(
+        '<h1>On scripts</h1><p>javascript, onclick=, srcdoc="", <a href="c2.xhtml">next</a></p>'
+    )
     assert codes(corpus.epub(extra={"a.xhtml": text}), "a.epub", EPUB_POLICY) == ()
     tight = EPUB_POLICY.replace(content_checks=(EmbeddedContent(max_page_bytes=100),))
     assert codes(corpus.epub(extra={"a.xhtml": text * 3}), "a.epub", tight) == ("check_failed",)

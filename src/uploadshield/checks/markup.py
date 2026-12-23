@@ -91,6 +91,7 @@ _ACTIVE_ELEMENTS = {
 _ANIMATIONS = frozenset({"set", "animate"})
 _ANIMATED_TARGET = re.compile(r"(?:[^\s:]+:)?(?:href|on[a-z])")
 _EVENT_HANDLER = "event handler attribute"
+_INLINE_DOCUMENT = "inline document"  # srcdoc="...": a page of its own, as an attribute
 
 
 def _after(pattern: re.Pattern[str], text: str, position: int) -> int:
@@ -145,6 +146,8 @@ def _active_tags(text: str) -> set[str]:
                 continue
             if _EVENT_NAME.fullmatch(name):
                 found.add(_EVENT_HANDLER)
+            elif name == "srcdoc":
+                found.add(_INLINE_DOCUMENT)
             elif animation and name.rpartition(":")[2] == "attributename":
                 target = html.unescape(assigned.partition("=")[2]).strip(" \t\r\n\f\"'")
                 if _ANIMATED_TARGET.match(target):
@@ -328,7 +331,7 @@ _EPUB = "application/epub+zip"
 #: The pages of an e-book, by name; members that start as markup are read as well.
 _PAGES = (".xhtml", ".html", ".htm", ".svg", ".xml")
 #: What makes a page run script (it may embed objects, which readers show as a fallback).
-_PAGE_SCRIPTS = frozenset({"script element", "handler element", _EVENT_HANDLER})
+_PAGE_SCRIPTS = frozenset({"script element", "handler element", _EVENT_HANDLER, _INLINE_DOCUMENT})
 _EOCD = b"PK\x05\x06"
 _CENTRAL_DIRECTORY = b"PK\x01\x02"
 _EOCD_SEARCH_WINDOW = 65_557  # 22-byte record + maximum comment length

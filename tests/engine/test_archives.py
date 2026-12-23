@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import io
+import random
 import struct
 import tarfile
 import tracemalloc
@@ -518,6 +519,178 @@ def test_headers_that_contradict_the_directory(offset: int, value: int) -> None:
     policy = ZIP_POLICY.replace(content_checks=(ArchiveSafety(verify_sizes=False),))
     assert reason(bytes(archive), "a.zip", policy) == ("archive_corrupt", "header mismatch")
     assert codes(bytes(archive), "a.zip", ZIP_POLICY) == ("archive_corrupt",)
+
+
+def packed(method: int, data: bytes) -> bytes:
+    """``data`` as a member of a ZIP holds it."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", method) as archive:
+        archive.writestr("a", data)
+        size = archive.infolist()[0].compress_size
+    return out.getvalue()[31 : 31 + size]
+
+
+def ends_early(method: int, *, name: bytes = b"a.txt", flags: int = 8) -> bytes:
+    """One member whose compressed data ends before its stated end; a stream reader goes
+    on there, with a descriptor and a member that the directory does not list."""
+    text = b"" if name.endswith(b"/") else b"hello"
+    crc, data = zlib.crc32(text), packed(method, text)
+    body = data + struct.pack("<4sIII", b"PK\7\x08", crc, len(data), len(text)) + HIDDEN
+    sizes = (crc, len(body), len(text))
+    given = (0, 0, 0) if flags & 8 else sizes
+    local = struct.pack("<4sHHHHHIIIHH", b"PK\3\4", 20, flags, method, 0, 33, *given, len(name), 0)
+    local += name + body + struct.pack("<4sIII", b"PK\7\x08", *sizes)
+    central = struct.pack(
+        "<4sBBHHHHHIIIH16x", b"PK\1\2", 20, 3, 20, flags, method, 0, 33, *sizes, len(name)
+    ) + name  # fmt: skip
+    return (
+        local
+        + central
+        + struct.pack("<4sHHHHIIH", b"PK\5\6", 0, 0, 1, 1, len(central), len(local), 0)
+    )
+
+
+@pytest.mark.parametrize("verify_sizes", [True, False])
+@pytest.mark.parametrize("name", [b"a.txt", b"a/"])
+@pytest.mark.parametrize("flags", [0, 8])
+@pytest.mark.parametrize("method", [zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
+def test_compressed_data_that_ends_early(
+    method: int, flags: int, name: bytes, verify_sizes: bool
+) -> None:
+    policy = ZIP_POLICY.replace(content_checks=(ArchiveSafety(verify_sizes=verify_sizes),))
+    archive = ends_early(method, name=name, flags=flags)
+    with zipfile.ZipFile(io.BytesIO(archive)) as opened:  # which sees nothing wrong
+        assert opened.namelist() == [name.decode()]
+        assert opened.testzip() is None
+    measured = verify_sizes and method != zipfile.ZIP_LZMA
+    # Except in deflated data, the signature of a descriptor is suspicious by itself.
+    unmeasured = "header mismatch" if flags and method != zipfile.ZIP_DEFLATED else "unlisted data"
+    expected = ("archive_corrupt", None if measured else unmeasured)
+    assert reason(archive, "a.zip", policy) == expected
+
+
+def test_compressed_data_that_ends_early_in_an_encrypted_member() -> None:
+    policy = ZIP_POLICY.replace(content_checks=(ArchiveSafety(allow_encrypted=True),))
+    archive = ends_early(zipfile.ZIP_DEFLATED, flags=9)
+    assert reason(archive, "a.zip", policy) == ("archive_corrupt", "unlisted data")
+
+
+def test_a_signature_in_compressed_data_is_looked_into_not_refused() -> None:
+    # Data that does not compress is stored in blocks, signature and all.
+    data = bytes(range(256)) * 2 + b"PK\3\4" + bytes(range(255, -1, -1))
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=0) as archive:
+        archive.writestr("a.bin", data)
+    assert out.getvalue().count(b"PK\3\4") == 2
+    for verify_sizes in (True, False):
+        policy = ZIP_POLICY.replace(content_checks=(ArchiveSafety(verify_sizes=verify_sizes),))
+        assert codes(out.getvalue(), "a.zip", policy) == ()
+
+
+def streamed(method: int, descriptor: bytes | None, *, extra: bytes = b"") -> bytes:
+    """a.txt with its sizes in a descriptor - or whatever stands in its place."""
+    data, crc = packed(method, b"hello"), zlib.crc32(b"hello")
+    sizes = (crc, len(data), 5)
+    if descriptor is None:
+        descriptor = b"PK\7\x08" + struct.pack("<III", *sizes)
+    head = (b"PK\3\4", 20, 8, method, 0, 33, 0, 0, 0, 5, len(extra))
+    body = struct.pack("<4sHHHHHIIIHH", *head) + b"a.txt" + extra + data + descriptor
+    entry = (b"PK\1\2", 20, 3, 20, 8, method, 0, 33, *sizes, 5)
+    directory = struct.pack("<4sBBHHHHHIIIH16x", *entry) + b"a.txt"
+    end = struct.pack("<4sHHHHIIH", b"PK\5\6", 0, 0, 1, 1, len(directory), len(body), 0)
+    return body + directory + end
+
+
+def test_sizes_that_follow_the_data_must_be_there() -> None:
+    # Without them a stream reader searches for the next header, in the data that follows.
+    crc = zlib.crc32(b"hello")
+    size = len(packed(zipfile.ZIP_DEFLATED, b"hello"))
+    unsigned, wide = struct.pack("<III", crc, size, 5), struct.pack("<IQQ", crc, size, 5)
+    zip64 = struct.pack("<HHQQ", 1, 16, 0, 0)
+    mismatch = ("archive_corrupt", "header mismatch")
+    deflated, stored = zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED
+    for archive, expected in (
+        (streamed(deflated, None), ("", None)),
+        (streamed(deflated, unsigned), ("", None)),
+        (streamed(deflated, wide, extra=zip64), ("", None)),
+        (streamed(stored, None), ("", None)),
+        (streamed(deflated, b""), mismatch),
+        (streamed(deflated, bytes(16)), mismatch),
+        (streamed(deflated, unsigned, extra=zip64), mismatch),  # read as twenty bytes
+        (streamed(stored, struct.pack("<III", crc, 5, 5)), mismatch),  # cannot be found
+    ):
+        assert reason(archive, "a.zip", ZIP_POLICY) == expected
+
+
+def names_in_stream(data: bytes) -> list[str]:
+    """The members a reader finds that never looks at the directory."""
+    names, at = [], 0
+    while data[at : at + 4] == b"PK\3\4" and len(data) >= at + 30:
+        flags, method = struct.unpack_from("<HH", data, at + 6)
+        length, _, name, extra = struct.unpack_from("<IIHH", data, at + 18)
+        names.append(data[at + 30 : at + 30 + name].decode("latin-1"))
+        at += 30 + name + extra
+        if method == zipfile.ZIP_DEFLATED:
+            inflate = zlib.decompressobj(-zlib.MAX_WBITS)
+            try:
+                inflate.decompress(data[at:])
+            except zlib.error:
+                break
+            if not inflate.eof:
+                break
+            at = len(data) - len(inflate.unused_data)
+        elif flags & 8 and not length:
+            at = data.find(b"PK\7\x08", at)
+            if at < 0:
+                break
+        else:
+            at += length
+        if flags & 8:
+            at += 16 if data[at : at + 4] == b"PK\7\x08" else 12
+    return names
+
+
+def random_archive(rng: random.Random) -> tuple[bytes, list[str]]:
+    """An archive with a member that the directory does not list, somewhere."""
+    signed = b"PK\7\x08" + struct.pack("<III", zlib.crc32(b"a"), 1, 1)
+    body, directory, names = b"", b"", []
+    for number in range(rng.randint(1, 3)):
+        name = f"m{number}{rng.choice(['.txt', '/'])}"
+        content = rng.choice([b"", b"hello", HIDDEN, b"a" + signed + HIDDEN])
+        method, flags = rng.choice([(0, 0), (0, 8), (8, 0), (8, 8), (8, 8)])
+        data = packed(method, content)
+        if rng.random() < 0.3:
+            data += rng.choice([b"", signed]) + HIDDEN
+        sizes = (zlib.crc32(content), len(data), len(content))
+        given = sizes if not flags or rng.random() < 0.2 else (0, 0, 0)
+        head = (b"PK\3\4", 20, flags, method, 0, 33, *given, len(name), 0)
+        offset = len(body)
+        body += struct.pack("<4sHHHHHIIIHH", *head) + name.encode() + data
+        if flags and rng.random() < 0.9:
+            body += rng.choice([b"PK\7\x08", b"PK\7\x08", b""]) + struct.pack("<III", *sizes)
+        body += rng.choice([b""] * 9 + [HIDDEN])
+        entry = (b"PK\1\2", 20, 3, 20, flags, method, 0, 33, *sizes, len(name))
+        directory += struct.pack("<4sBBHHHHHIIIH12xI", *entry, offset) + name.encode()
+        names.append(name)
+    count = len(names)
+    end = struct.pack("<4sHHHHIIH", b"PK\5\6", 0, 0, count, count, len(directory), len(body), 0)
+    return body + directory + end, names
+
+
+def test_stream_readers_find_no_member_that_was_not_judged() -> None:
+    rng = random.Random(20261223)
+    accepted = 0
+    policies = [
+        ZIP_POLICY.replace(content_checks=(ArchiveSafety(verify_sizes=verify),))
+        for verify in (True, False)
+    ]
+    for _ in range(3_000):
+        archive, names = random_archive(rng)
+        for policy in policies:
+            if not codes(archive, "a.zip", policy):
+                accepted += 1
+                assert set(names_in_stream(archive)) <= set(names)
+    assert accepted > 1_000
 
 
 def test_stored_data_that_ends_early_for_a_stream_reader() -> None:

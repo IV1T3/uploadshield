@@ -194,7 +194,7 @@ member, are judged like its name.
 
 | Code | When | Details |
 |---|---|---|
-| `archive_corrupt` | the archive cannot be read consistently: a damaged ZIP, tar header or compressed stream, a truncated archive, a tar header hidden behind other data in a compressed stream, or a ZIP whose local headers and central directory disagree | `member` (when one member is at fault); `reason`: `"header mismatch"` or `"unlisted data"`; `tar_header_at` (the offset of a hidden tar header) |
+| `archive_corrupt` | the archive cannot be read consistently: a damaged ZIP, tar header or compressed stream, a truncated archive, a tar header hidden behind other data in a compressed stream, or a ZIP whose local headers and central directory disagree or whose data ends elsewhere than they say | `member` (when one member is at fault); `reason`: `"header mismatch"` or `"unlisted data"`; `tar_header_at` (the offset of a hidden tar header) |
 | `archive_bomb` | too many members, too large, too high a ratio, overlapping entries, a member inflating beyond its header, a compressed stream decompressing beyond the budget or ratio, nesting too deep or too large, tar headers too large | `reason`: `"headers"` for tar headers; `entries`, `uncompressed`, `ratio`, `overlapping`, `archive`; or `member`, `declared`, `measured_at_least`; or `archive`, `measured_at_least`; or `member` |
 | `archive_unsafe_path` | absolute paths, drive letters, `..`, NUL bytes, symbolic links; in tar archives also hard links, device files and FIFOs | `paths` (up to 10) |
 | `archive_dangerous_member` | members with a dangerous extension or a server configuration name | `members` (up to 10; nested ones as `outer.zip/inner.zip/x`) |
@@ -385,7 +385,8 @@ Refuses files that smuggle server-side code or a second file format.
 - **In PDFs** (`scan_pdf`) it refuses PHP tags, PHAR stubs and an appended ZIP archive:
   an `include` or `phar://` runs those from a `.pdf` too.
 - **In e-books** (`scan_epub`) it reads the pages of an EPUB and refuses `<script>`
-  elements, event-handler attributes and `javascript:` URIs, which e-book readers run.
+  elements, event-handler attributes, `srcdoc` attributes and `javascript:` URIs, which
+  e-book readers run.
 
 The short tag `<?` needs PHP's `short_open_tag` setting and is recognised by what
 follows it, not by a PHP parser: a statement that starts like prose (a constant, then
