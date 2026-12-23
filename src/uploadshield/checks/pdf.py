@@ -83,8 +83,10 @@ _SPACE = re.compile(rb"[\x00\t\n\f\r ]+")
 #: How a path on a server starts: slashes, a host and one more slash.  Images and other
 #: streams hold every short sequence of bytes, so two slashes alone would prove nothing.
 _SHARE_PATH = re.compile(
-    r"\s*(?:(?:smb|file):)?(?:[\\/]{2,}+[\w.$@%?-]+|[\\/]\?\?)[\\/]", re.IGNORECASE
+    r"\s*(?:(?:smb|file):)?(?:[\\/]{2,}+[\w.$@%?:\[\]-]+|[\\/]\?\?)[\\/]", re.IGNORECASE
 )
+#: A Windows device path, such as ``\\\\?\\UNC\\host``: no way to name an ordinary document.
+_DEVICE_PATH = re.compile(r"\s*(?:file:)?(?:[\\/]{2,}+[?.]|[\\/]\?\?)[\\/]", re.IGNORECASE)
 _BOMS = {b"\xfe\xff": "utf-16-be", b"\xff\xfe": "utf-16-le"}
 
 
@@ -110,6 +112,8 @@ def _names_share(data: bytes) -> bool:
 def _is_share(value: bytes) -> bool:
     value = value.removeprefix(b"\xef\xbb\xbf")
     text = value.decode(_BOMS.get(value[:2], "latin-1"), "ignore").lstrip("\ufeff")
+    if _DEVICE_PATH.match(text):
+        return True  # this may be the start of it only: "..", which leads elsewhere, follows
     return _SHARE_PATH.match(text) is not None and is_network_share(text)
 
 

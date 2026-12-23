@@ -622,10 +622,72 @@ def test_sizes_that_follow_the_data_must_be_there() -> None:
         assert reason(archive, "a.zip", ZIP_POLICY) == expected
 
 
+def runs_on(name: bytes, *, flags: int) -> bytes:
+    """``name`` has no data at all, though it claims to be deflated: a stream reader takes
+    what follows for it - a block that swallows the next header and ends in the data of
+    that member, in front of a member that the directory does not list."""
+    header = local_entry(b"b.bin", b"")
+    block = 0xFF10
+    start = b"\0" + struct.pack("<HH", block, block ^ 0xFFFF)
+    if flags & 8:  # the block starts in the descriptor: its "CRC", and a zero of the size
+        crc = int.from_bytes(start[:4], "little")
+        start = struct.pack("<III", crc, 0, 0)
+    else:
+        crc = 0
+    given = (0, 0, 0) if flags & 8 else (crc, 0, 0)
+    head = (b"PK\3\4", 20, flags, zipfile.ZIP_DEFLATED, 0, 33, *given, len(name), 0)
+    first = struct.pack("<4sHHHHHIIIHH", *head) + name + start
+    data = b"x" * (block - (len(start) - 5) - len(header)) + b"\3\0"
+    data += b"PK\7\x08" + bytes(12) if flags & 8 else b""
+    data += HIDDEN
+    entry = (b"PK\1\2", 20, 3, 20, flags, zipfile.ZIP_DEFLATED, 0, 33, crc, 0, 0, len(name))
+    directory = struct.pack("<4sBBHHHHHIIIH16x", *entry) + name
+    directory += central_entry(b"b.bin", data, len(first))
+    body = first + local_entry(b"b.bin", data)
+    end = struct.pack("<4sHHHHIIH", b"PK\5\6", 0, 0, 2, 2, len(directory), len(body), 0)
+    return body + directory + end
+
+
+@pytest.mark.parametrize("verify_sizes", [True, False])
+@pytest.mark.parametrize("flags", [0, 8])
+@pytest.mark.parametrize("name", [b"a.txt", b"a/"])
+def test_compressed_data_that_does_not_end(name: bytes, flags: int, verify_sizes: bool) -> None:
+    archive = runs_on(name, flags=flags)
+    with zipfile.ZipFile(io.BytesIO(archive)) as opened:
+        assert opened.namelist() == [name.decode(), "b.bin"]
+    assert "shell.php" in names_in_stream(archive)
+    policy = ZIP_POLICY.replace(content_checks=(ArchiveSafety(verify_sizes=verify_sizes),))
+    measured = verify_sizes and name == b"a.txt"
+    expected = ("archive_corrupt", None if measured else "unlisted data")
+    assert reason(archive, "a.zip", policy) == expected
+
+
+def test_a_directory_without_data_is_fine_unless_a_header_is_hidden() -> None:
+    # Some tools call the directories they add deflated.
+    archive = bytearray(corpus.build_zip({"a/": b"", "a/b.txt": b"x"}))
+    struct.pack_into("<H", archive, 8, zipfile.ZIP_DEFLATED)
+    struct.pack_into("<H", archive, archive.find(b"PK\1\2") + 10, zipfile.ZIP_DEFLATED)
+    assert codes(bytes(archive), "a.zip", ZIP_POLICY) == ()
+
+
+@pytest.mark.parametrize("name", [b"a.txt", b"a/"])
+def test_the_two_sizes_of_stored_data_must_agree(name: bytes) -> None:
+    sizes = (0, 0, 60)  # some readers go by the second one
+    head = (b"PK\3\4", 20, 0, 0, 0, 33, *sizes, len(name), 0)
+    body = struct.pack("<4sHHHHHIIIHH", *head) + name
+    entry = (b"PK\1\2", 20, 3, 20, 0, 0, 0, 33, *sizes, len(name))
+    directory = struct.pack("<4sBBHHHHHIIIH16x", *entry) + name
+    end = struct.pack("<4sHHHHIIH", b"PK\5\6", 0, 0, 1, 1, len(directory), len(body), 0)
+    policy = ZIP_POLICY.replace(content_checks=(ArchiveSafety(verify_sizes=False),))
+    found = reason(body + directory + end, "a.zip", policy)
+    assert found == ("archive_corrupt", "header mismatch")
+
+
 def names_in_stream(data: bytes) -> list[str]:
-    """The members a reader finds that never looks at the directory."""
+    """The members a reader finds that never looks at the directory, and searches for the
+    next header when it has lost its place."""
     names, at = [], 0
-    while data[at : at + 4] == b"PK\3\4" and len(data) >= at + 30:
+    while (at := data.find(b"PK\3\4", at)) >= 0 and len(data) >= at + 30:
         flags, method = struct.unpack_from("<HH", data, at + 6)
         length, _, name, extra = struct.unpack_from("<IIHH", data, at + 18)
         names.append(data[at + 30 : at + 30 + name].decode("latin-1"))
@@ -659,7 +721,9 @@ def random_archive(rng: random.Random) -> tuple[bytes, list[str]]:
         content = rng.choice([b"", b"hello", HIDDEN, b"a" + signed + HIDDEN])
         method, flags = rng.choice([(0, 0), (0, 8), (8, 0), (8, 8), (8, 8)])
         data = packed(method, content)
-        if rng.random() < 0.3:
+        if rng.random() < 0.1:
+            content = data = b""
+        elif rng.random() < 0.3:
             data += rng.choice([b"", signed]) + HIDDEN
         sizes = (zlib.crc32(content), len(data), len(content))
         given = sizes if not flags or rng.random() < 0.2 else (0, 0, 0)

@@ -522,8 +522,21 @@ HEX_SHARE = b"<" + rb"\\evil.example\s\x.pdf".hex().encode() + b">"
         b"(//" + b"\\\r\n" * 300 + b"evil.example/s/x.pdf)",
         b"(" + b" " * 3000 + b"//evil.example/s/x.pdf)",
         b"(" + b"".join(b"\\%03o" % c for c in b"file://" + b"a." * 125 + b"ab/s/x") + b")",
+        b"(//?/C:/()/../../UNC/evil.example/s/x.pdf)",
+        b"(//./C:/x.pdf)",
+        b"(//[2001:db8::1]/s/x.pdf)",
     ],
-    ids=["comment", "blanks in hex", "line ends", "line ends inside", "blanks", "long host"],
+    ids=[
+        "comment",
+        "blanks in hex",
+        "line ends",
+        "line ends inside",
+        "blanks",
+        "long host",
+        "after brackets",
+        "device path",
+        "address",
+    ],
 )
 def test_pdf_links_to_a_network_share_written_to_be_missed(file: bytes) -> None:
     assert codes(goto(file), "a.pdf") == ("pdf_active_content",)

@@ -589,11 +589,19 @@ class _Walk:
         else:
             for info in entries:
                 # The contents of encrypted members cannot be measured.
-                measured = check.verify_sizes and not info.flag_bits & 0x1
-                if measured and (info.compress_size or not info.is_dir()):
+                measured = (
+                    check.verify_sizes
+                    and not info.flag_bits & 0x1
+                    and bool(info.compress_size or not info.is_dir())
+                )
+                if measured:
                     self.member(zf, fh, info, depth=depth, prefix=prefix)
-                if not (measured and info.compress_type in _DELIMITED) and self.hides_member(
-                    zf, fh, info
+                # A header that is not listed may be harmless: an archive in the archive
+                # has some.  It is, if no reader can lose its place and arrive there.
+                if (
+                    layout.unlisted_headers
+                    and not (measured and info.compress_type in _DELIMITED)
+                    and not self.ends_where_stated(zf, fh, info)
                 ):
                     layout.problem = layout.problem or ("unlisted data", info.filename)
         # Last, as a member that lies about its size was named more precisely above.
@@ -639,23 +647,20 @@ class _Walk:
         if kind := _archive_kind(data):  # always set: only archives are kept
             self.nested(data, kind, depth=depth + 1, prefix=f"{name}/", member=name)
 
-    def hides_member(self, zf: zipfile.ZipFile, fh: IO[bytes], info: zipfile.ZipInfo) -> bool:
-        """Whether compressed data that was not measured may end early, before a header
-        that a stream reader would take for the next member's (see ``_require_end``)."""
+    def ends_where_stated(self, zf: zipfile.ZipFile, fh: IO[bytes], info: zipfile.ZipInfo) -> bool:
+        """Whether a member that was not measured ends where the headers say, for a reader
+        that goes by the data itself (see ``_require_end``)."""
         start = _data_offset(fh, info)
         if info.compress_type == zipfile.ZIP_STORED or start is None:
-            return False  # judged by _Layout
-        if not count_in(fh, _LOCAL_HEADER, start, start + info.compress_size + 3):
+            return True  # judged by _Layout
+        if info.flag_bits & 0x1 or info.compress_type not in _DELIMITED or not info.compress_size:
             return False
-        if info.flag_bits & 0x1 or info.compress_type not in _DELIMITED:
-            return True
-        # Compressed data holds these four bytes by chance every 4 GB: look where it ends.
         limit = self.remaining() + 1
         measured = _inflate(zf, fh, info, limit=limit, keep=False)
         if measured is None or measured[0] >= limit:
-            return True
+            return False
         self.inflated += measured[0]
-        return False
+        return True
 
     def remaining(self) -> int:
         return self.check.max_uncompressed_bytes - self.inflated
@@ -667,7 +672,8 @@ class _Layout:
 
     ``overlapping`` is set when two members share bytes, ``problem`` when an extractor
     that reads the file as a stream (libarchive from a pipe, Java's ``ZipInputStream``)
-    would find other members than the directory lists.
+    would find other members than the directory lists.  ``unlisted_headers`` says that the
+    file holds more headers of members than it lists, wherever they are.
     """
 
     def __init__(self, zf: zipfile.ZipFile, fh: IO[bytes], size: int) -> None:
@@ -675,6 +681,7 @@ class _Layout:
         self._names: dict[int, set[str]] = {}  # by offset: a name may occur twice
         self.overlapping = False
         self.problem: tuple[str, str] | None = None
+        self.unlisted_headers = count_in(fh, _LOCAL_HEADER, 0, size) > len(zf.infolist())
         position = 0
         for info in sorted(zf.infolist(), key=lambda e: e.header_offset):
             if info.header_offset < position:
@@ -742,6 +749,8 @@ class _Layout:
         length = _LOCAL_HEADER_SIZE + name_length + extra_length
         if method != info.compress_type or (flags ^ info.flag_bits) & 0x1:
             return None
+        if method == zipfile.ZIP_STORED and not flags & 0x1 and listed[1] != listed[2]:
+            return None  # readers differ in which of the two sizes they go by
         if not flags & 0x8:
             return length if stated == listed else None
         # The sizes follow the data, in a descriptor; here they are zero (or right).
