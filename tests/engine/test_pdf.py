@@ -524,6 +524,8 @@ HEX_SHARE = b"<" + rb"\\evil.example\s\x.pdf".hex().encode() + b">"
         b"(" + b"".join(b"\\%03o" % c for c in b"file://" + b"a." * 125 + b"ab/s/x") + b")",
         b"(//?/C:/()/../../UNC/evil.example/s/x.pdf)",
         b"(//./C:/x.pdf)",
+        b"(//??/C:/()/../../UNC/evil.example/s/x.pdf)",
+        b"(file:///??/C:/()/../../UNC/evil.example/s/x.pdf)",
         b"(//[2001:db8::1]/s/x.pdf)",
     ],
     ids=[
@@ -535,6 +537,8 @@ HEX_SHARE = b"<" + rb"\\evil.example\s\x.pdf".hex().encode() + b">"
         "long host",
         "after brackets",
         "device path",
+        "NT path",
+        "NT path in a URL",
         "address",
     ],
 )

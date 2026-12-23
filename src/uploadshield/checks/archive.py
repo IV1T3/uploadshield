@@ -600,6 +600,7 @@ class _Walk:
                 # has some.  It is, if no reader can lose its place and arrive there.
                 if (
                     layout.unlisted_headers
+                    and layout.problem is None  # the first one decides: no work for the rest
                     and not (measured and info.compress_type in _DELIMITED)
                     and not self.ends_where_stated(zf, fh, info)
                 ):
@@ -655,7 +656,7 @@ class _Walk:
             return True  # judged by _Layout
         if info.flag_bits & 0x1 or info.compress_type not in _DELIMITED or not info.compress_size:
             return False
-        limit = self.remaining() + 1
+        limit = min(info.file_size, self.remaining()) + 1
         measured = _inflate(zf, fh, info, limit=limit, keep=False)
         if measured is None or measured[0] >= limit:
             return False

@@ -662,6 +662,37 @@ def test_compressed_data_that_does_not_end(name: bytes, flags: int, verify_sizes
     assert reason(archive, "a.zip", policy) == expected
 
 
+def test_members_that_lie_about_their_size_are_not_all_decompressed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uploadshield.checks import archive as module
+
+    produced = 0
+    decompress = module._output
+
+    def counting(*args: Any) -> Any:
+        nonlocal produced
+        for piece in decompress(*args):
+            produced += len(piece)
+            yield piece
+
+    monkeypatch.setattr(module, "_output", counting)
+    data = packed(zipfile.ZIP_DEFLATED, bytes(20_000_000))
+    body, directory = local_entry(b"n.bin", HIDDEN), central_entry(b"n.bin", HIDDEN, 0)
+    for number in range(20):
+        name, sizes = b"%d" % number, (0, len(data), 10)
+        method = zipfile.ZIP_DEFLATED
+        entry = (b"PK\1\2", 20, 3, 20, 0, method, 0, 33, *sizes, len(name))
+        directory += struct.pack("<4sBBHHHHHIIIH12xI", *entry, len(body)) + name
+        head = (b"PK\3\4", 20, 0, method, 0, 33, *sizes, len(name), 0)
+        body += struct.pack("<4sHHHHHIIIHH", *head) + name + data
+    end = struct.pack("<4sHHHHIIH", b"PK\5\6", 0, 0, 21, 21, len(directory), len(body), 0)
+    policy = ZIP_POLICY.replace(content_checks=(ArchiveSafety(verify_sizes=False),))
+    found = reason(body + directory + end, "a.zip", policy)
+    assert found == ("archive_corrupt", "unlisted data")
+    assert produced < 2_000_000
+
+
 def test_a_directory_without_data_is_fine_unless_a_header_is_hidden() -> None:
     # Some tools call the directories they add deflated.
     archive = bytearray(corpus.build_zip({"a/": b"", "a/b.txt": b"x"}))

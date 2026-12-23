@@ -86,7 +86,7 @@ _SHARE_PATH = re.compile(
     r"\s*(?:(?:smb|file):)?(?:[\\/]{2,}+[\w.$@%?:\[\]-]+|[\\/]\?\?)[\\/]", re.IGNORECASE
 )
 #: A Windows device path, such as ``\\\\?\\UNC\\host``: no way to name an ordinary document.
-_DEVICE_PATH = re.compile(r"\s*(?:file:)?(?:[\\/]{2,}+[?.]|[\\/]\?\?)[\\/]", re.IGNORECASE)
+_DEVICE_PATH = re.compile(r"\s*(?:file:)?(?:[\\/]{2,}+[?.]|[\\/]++\?\?)[\\/]", re.IGNORECASE)
 _BOMS = {b"\xfe\xff": "utf-16-be", b"\xff\xfe": "utf-16-le"}
 
 
